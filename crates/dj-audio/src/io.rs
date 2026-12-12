@@ -284,9 +284,72 @@ pub fn synth_kiki_desi_track(
 }
 
 /// Real-time speaker playback handle backed by `cpal` (enabled by the default `live-audio` feature).
+///
+/// Uses a dedicated producer thread + ~370 ms stereo ring buffer + linear 48 kHz resampler so
+/// the real-time WASAPI/CoreAudio/ALSA callback NEVER blocks on UI/queue locks or suffers from
+/// zero-order-hold resampling grit!
 #[cfg(feature = "live-audio")]
 pub struct LiveAudioOutput {
     _stream: cpal::Stream,
+    running: Arc<std::sync::atomic::AtomicBool>,
+    producer: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "live-audio")]
+impl Drop for LiveAudioOutput {
+    fn drop(&mut self) {
+        self.running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.producer.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(feature = "live-audio")]
+struct StereoRingBuffer {
+    buf: Vec<[f32; 2]>,
+    read_idx: usize,
+    write_idx: usize,
+    count: usize,
+}
+
+#[cfg(feature = "live-audio")]
+impl StereoRingBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: vec![[0.0; 2]; capacity],
+            read_idx: 0,
+            write_idx: 0,
+            count: 0,
+        }
+    }
+
+    fn free_space(&self) -> usize {
+        self.buf.len() - self.count
+    }
+
+    fn push_slice(&mut self, frames: &[[f32; 2]]) {
+        let cap = self.buf.len();
+        for &f in frames {
+            if self.count >= cap {
+                break;
+            }
+            self.buf[self.write_idx] = f;
+            self.write_idx = (self.write_idx + 1) % cap;
+            self.count += 1;
+        }
+    }
+
+    fn pop_frame(&mut self) -> Option<[f32; 2]> {
+        if self.count == 0 {
+            return None;
+        }
+        let f = self.buf[self.read_idx];
+        self.read_idx = (self.read_idx + 1) % self.buf.len();
+        self.count -= 1;
+        Some(f)
+    }
 }
 
 #[cfg(feature = "live-audio")]
@@ -297,6 +360,9 @@ impl LiveAudioOutput {
         engine: Arc<Mutex<AutoDjEngine>>,
         recorder: Option<Arc<Mutex<Vec<[f32; 2]>>>>,
     ) -> AudioResult<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
         let host = cpal::default_host();
@@ -312,41 +378,100 @@ impl LiveAudioOutput {
         let device_sr = default_cfg.sample_rate().0;
         let config: cpal::StreamConfig = default_cfg.into();
 
-        // Simple sample-rate ratio accumulator if device runs at 48 kHz vs internal 44.1 kHz.
+        // ~370 ms lock-isolated stereo ring buffer absorbs any UI/queue/GPU jitter completely!
+        const RING_CAP: usize = 16_384;
+        const TARGET_FILL: usize = 11_025; // ~250 ms pre-buffered headroom
+        let ring = Arc::new(Mutex::new(StereoRingBuffer::new(RING_CAP)));
+        let running = Arc::new(AtomicBool::new(true));
+
+        // Pre-fill initial ~120 ms before starting the speaker stream so playback starts glitch-free.
+        {
+            let mut init_chunk = vec![[0.0_f32; 2]; 5_120];
+            if let Ok(mut guard) = engine.lock() {
+                guard.process_block(&mut init_chunk);
+            }
+            if let Ok(mut rb) = ring.lock() {
+                rb.push_slice(&init_chunk);
+            }
+        }
+
+        // Dedicated producer thread renders 512-frame DSP blocks off the real-time audio callback.
+        let prod_ring = Arc::clone(&ring);
+        let prod_running = Arc::clone(&running);
+        let producer = std::thread::Builder::new()
+            .name("dj-audio-producer".to_string())
+            .spawn(move || {
+                let mut block = vec![[0.0_f32; 2]; 512];
+                while prod_running.load(Ordering::Relaxed) {
+                    let needs_more = prod_ring
+                        .lock()
+                        .map(|rb| rb.count < TARGET_FILL && rb.free_space() >= block.len())
+                        .unwrap_or(false);
+                    if !needs_more {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+
+                    {
+                        let mut guard = match engine.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard.process_block(&mut block);
+                    }
+
+                    if let Some(rec) = &recorder {
+                        if let Ok(mut rec_guard) = rec.lock() {
+                            rec_guard.extend_from_slice(&block);
+                        }
+                    }
+
+                    if let Ok(mut rb) = prod_ring.lock() {
+                        rb.push_slice(&block);
+                    }
+                }
+            })
+            .map_err(|e| AudioError::Playback(format!("spawn audio producer: {e}")))?;
+
+        // Clean linear-interpolating sample-rate converter (e.g. 44.1 kHz engine -> 48 kHz WASAPI).
         let ratio = f64::from(ENGINE_SAMPLE_RATE) / f64::from(device_sr.max(8_000));
         let mut frac_accum = 0.0_f64;
-        let mut last_frame = [0.0_f32; 2];
+        let mut prev_frame = [0.0_f32; 2];
+        let mut curr_frame = [0.0_f32; 2];
 
         let err_fn = |err| {
             eprintln!("[audio stream error] {err}");
         };
 
+        let cb_ring = Arc::clone(&ring);
         let stream = device
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    let mut guard = match engine.lock() {
+                    // Only hold the tiny ring-buffer mutex for microseconds — NEVER blocks on engine!
+                    let mut rb = match cb_ring.lock() {
                         Ok(g) => g,
                         Err(poisoned) => poisoned.into_inner(),
                     };
 
-                    let mut rec_guard = recorder.as_ref().and_then(|r| r.lock().ok());
-
                     for out_frame in data.chunks_mut(channels) {
                         frac_accum += ratio;
                         while frac_accum >= 1.0 {
-                            last_frame = guard.next_frame();
-                            if let Some(rec) = rec_guard.as_mut() {
-                                rec.push(last_frame);
-                            }
+                            prev_frame = curr_frame;
+                            curr_frame = rb.pop_frame().unwrap_or([0.0, 0.0]);
                             frac_accum -= 1.0;
                         }
+                        let a = frac_accum as f32;
+                        let interp = [
+                            prev_frame[0] + (curr_frame[0] - prev_frame[0]) * a,
+                            prev_frame[1] + (curr_frame[1] - prev_frame[1]) * a,
+                        ];
 
                         if channels == 1 {
-                            out_frame[0] = (last_frame[0] + last_frame[1]) * 0.5;
+                            out_frame[0] = (interp[0] + interp[1]) * 0.5;
                         } else if channels >= 2 {
-                            out_frame[0] = last_frame[0];
-                            out_frame[1] = last_frame[1];
+                            out_frame[0] = interp[0];
+                            out_frame[1] = interp[1];
                             for ch in out_frame.iter_mut().skip(2) {
                                 *ch = 0.0;
                             }
@@ -362,6 +487,10 @@ impl LiveAudioOutput {
             .play()
             .map_err(|e| AudioError::Playback(e.to_string()))?;
 
-        Ok(Self { _stream: stream })
+        Ok(Self {
+            _stream: stream,
+            running,
+            producer: Some(producer),
+        })
     }
 }

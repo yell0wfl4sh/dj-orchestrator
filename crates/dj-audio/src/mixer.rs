@@ -165,10 +165,12 @@ struct ActiveTransition {
     reason: String,
     start_beat: f64,
     total_beats: f64,
+    bridge_beats: f64,
     start_bpm: f32,
     target_bpm: f32,
     from_root_hz: f32,
     to_root_hz: f32,
+    incoming_started: bool,
     fl_loop_engaged: bool,
     roll_halved: bool,
     bass_swapped: bool,
@@ -369,6 +371,8 @@ pub struct AutoDjEngine {
     /// Optional explicit CLI override for demo renders.
     max_track_play_secs_override: Option<f64>,
     current_track_started_beat: f64,
+    /// Replaced tracks parked here so the main thread frees their ~200 MB stem PCM OFF the audio thread!
+    retired_tracks: Vec<LoadedTrack>,
 }
 
 impl AutoDjEngine {
@@ -407,7 +411,13 @@ impl AutoDjEngine {
             force_mix_now: None,
             max_track_play_secs_override: None,
             current_track_started_beat: 0.0,
+            retired_tracks: Vec::new(),
         }
+    }
+
+    /// Returns any replaced tracks so the caller can drop their stem buffers off the audio thread.
+    pub fn drain_retired_tracks(&mut self) -> Vec<LoadedTrack> {
+        std::mem::take(&mut self.retired_tracks)
     }
 
     /// Hot-reloads user-edited rules from `rules.md` cleanly while playback continues.
@@ -504,7 +514,9 @@ impl AutoDjEngine {
                     track.drop_secs()
                 )
             };
-            self.deck_a.load(track, start);
+            if let Some(prev) = self.deck_a.load(track, start) {
+                self.retired_tracks.push(prev);
+            }
             self.deck_a.snap_fader(1.0);
             self.deck_a.set_bands(BandGains::unity());
             self.deck_a.play();
@@ -657,19 +669,51 @@ impl AutoDjEngine {
         let fallback_phase = self.total_beats.fract();
         let fallback_beat = ((self.total_beats.floor() as u64) % 4) as u8;
 
-        // Authoritative sample-locked groove clock:
-        // - While cruising: locked directly to the active track's transient-snapped BeatGrid!
-        // - During transitions: locked directly to the incoming deck's BeatGrid (which starts aligned to
-        //   outgoing's exact Beat 1 downbeat and never freezes during FL loops -> ZERO phase jumps ever!).
-        let (drum_phase, drum_beat_in_bar) = match &self.transition {
+        // Advance seamless bridge clock during transitions.
+        if let Some(tr) = &mut self.transition {
+            tr.bridge_beats += beats_per_sample;
+        }
+
+        // Authoritative sample-locked groove clock (ZERO phase jumps AND ZERO wide-BPM desync!):
+        // - Cruising: active track's transient-snapped BeatGrid.
+        // - Transition after incoming starts (at rate ≈ 1.00): incoming track's BeatGrid.
+        // - DrumBridge Phase 1 (before loop): outgoing track's BeatGrid (keeping bridge_beats phase-synced!).
+        // - DrumBridge Phase 2 (Bars 5-6 BPM glide): continuous phase-matched bridge_beats clock!
+        let (drum_phase, drum_beat_in_bar) = match &mut self.transition {
             None => self
                 .deck_ref(self.active_deck)
                 .grid_beat_position()
                 .unwrap_or((fallback_phase, fallback_beat)),
-            Some(tr) => self
-                .deck_ref(tr.to_deck)
-                .grid_beat_position()
-                .unwrap_or((fallback_phase, fallback_beat)),
+            Some(tr) => {
+                if tr.incoming_started {
+                    let to_id = tr.to_deck;
+                    match to_id {
+                        DeckId::A | DeckId::C => self.deck_a.grid_beat_position(),
+                        DeckId::B | DeckId::D => self.deck_b.grid_beat_position(),
+                    }
+                    .unwrap_or((fallback_phase, fallback_beat))
+                } else if !tr.fl_loop_engaged {
+                    let from_pos = match tr.from_deck {
+                        DeckId::A | DeckId::C => self.deck_a.grid_beat_position(),
+                        DeckId::B | DeckId::D => self.deck_b.grid_beat_position(),
+                    };
+                    if let Some((ph, bib)) = from_pos {
+                        // Keep bridge_beats continuously phase-locked to outgoing so Bar 5 handoff is 0.000 ms seamless!
+                        tr.bridge_beats = f64::from(bib) + ph;
+                        (ph, bib)
+                    } else {
+                        (
+                            tr.bridge_beats.fract(),
+                            ((tr.bridge_beats.floor() as u64) % 4) as u8,
+                        )
+                    }
+                } else {
+                    (
+                        tr.bridge_beats.fract(),
+                        ((tr.bridge_beats.floor() as u64) % 4) as u8,
+                    )
+                }
+            }
         };
 
         // Trigger new overlapping transition cleanly ON THE ACTIVE TRACK'S REAL BAR DOWNBEAT (Beat 1)!
@@ -680,7 +724,7 @@ impl AutoDjEngine {
         }
 
         // Update Seamless / DrumBridge / Wordplay choreography OR full-time Smart Live Kick Remix engine.
-        self.update_transition();
+        self.update_transition(drum_phase, drum_beat_in_bar);
 
         // Mix Deck A + Deck B (with tiered per-stem FL sidechain: bass ducks 85%, vocals stay crisp!)
         // + Punchy 909/Rumble Techno Rack + Key-Locked Harmonic Bridge Pad -> Shared Mixbus Glue -> Limiter.
@@ -798,18 +842,6 @@ impl AutoDjEngine {
         };
         let total_beats = f64::from(bars * 4);
 
-        // Compute Pick-In point so incoming track's DROP hits right on the Bass Swap downbeat!
-        // In SeamlessThread, Bass Swap lands at 75% progress (e.g. Bar 13 of 16 -> 12 bars tease).
-        // In WordplaySurprise, Surprise Drop lands at 75% progress (e.g. Bar 7 of 8 -> 6 bars echo hold).
-        let beats_to_swap = total_beats * 0.75;
-        let next_entry = if self.rules.align_incoming_drop_to_bass_swap {
-            next_track.drop_aligned_entry_secs(beats_to_swap, self.rules.skip_slow_intros)
-        } else if self.rules.skip_slow_intros {
-            next_track.intro_secs()
-        } else {
-            next_track.analysis.first_beat_secs
-        };
-
         let target_bpm = clamp_bpm_to_window(next_track.analysis.bpm, self.config.bpm_window);
         let from_root_hz = camelot_root_hz(current_key);
         let to_root_hz = camelot_root_hz(next_track.analysis.key);
@@ -817,17 +849,34 @@ impl AutoDjEngine {
         let bpm_gap = (next_track.analysis.bpm - self.master_bpm).abs();
 
         // Intelligent FL-Studio Strategy Decision:
-        // - Compatible keys (>= 0.65) & close tempo -> HARMONIC MELODY BLEND (lush overlapping tunes!)
-        // - Clashing keys (< 0.65) or big tempo shift (> 7 BPM) -> DRUM-BRIDGE DROP (zero melodic dissonance!)
+        // - Compatible keys (>= 0.65) & close tempo (<= 6.5 BPM) -> HARMONIC MELODY BLEND
+        // - Clashing keys (< 0.65) or wide BPM shift -> DRUM-BRIDGE DROP (glides BPM BEFORE Track 2 plays!)
         let strategy = match kind {
             TransitionKind::WordplaySurprise => TransitionStrategy::AcapellaWordplay,
             TransitionKind::SeamlessThread => {
-                if key_compat >= 0.65 && bpm_gap <= 7.5 {
+                if key_compat >= 0.65 && bpm_gap <= 6.5 {
                     TransitionStrategy::HarmonicBlend
                 } else {
                     TransitionStrategy::DrumBridgeDrop
                 }
             }
+        };
+
+        // Compute Pick-In point so incoming track's DROP hits right on Bar 13 Beat 1 (75% progress):
+        // - DrumBridgeDrop delays Track 2 playback until Bar 7 (37.5% progress, AFTER BPM glide finishes!)
+        //   so Track 2 plays exactly 37.5% of total_beats (6 bars) into its Drop at native rate ≈ 1.00!
+        // - HarmonicBlend / Wordplay play Track 2 from Bar 1 (75% of total_beats into its Drop).
+        let beats_to_swap = if strategy == TransitionStrategy::DrumBridgeDrop {
+            total_beats * 0.375
+        } else {
+            total_beats * 0.75
+        };
+        let next_entry = if self.rules.align_incoming_drop_to_bass_swap {
+            next_track.drop_aligned_entry_secs(beats_to_swap, self.rules.skip_slow_intros)
+        } else if self.rules.skip_slow_intros {
+            next_track.intro_secs()
+        } else {
+            next_track.analysis.first_beat_secs
         };
 
         let trigger_note = if manual_kind.is_some() {
@@ -855,19 +904,28 @@ impl AutoDjEngine {
             next_entry
         );
 
-        let incoming = self.deck_mut(to_deck);
-        incoming.load(next_track, next_entry);
-        incoming.align_to_beat_and_bar(beat_phase, beat_in_bar);
-        incoming.snap_fader(0.0);
-        incoming.set_bands(BandGains {
-            sub: 0.0,
-            low_mid: 0.25,
-            mid: 0.18,
-            high: 0.35,
-        });
-        incoming.set_stem_gains(StemGains::silent());
-        incoming.set_filter(0.58);
-        incoming.play();
+        let start_immediately = strategy != TransitionStrategy::DrumBridgeDrop;
+        let prev_track = {
+            let incoming = self.deck_mut(to_deck);
+            let prev = incoming.load(next_track, next_entry);
+            incoming.align_to_beat_and_bar(beat_phase, beat_in_bar);
+            incoming.snap_fader(0.0);
+            incoming.set_bands(BandGains {
+                sub: 0.0,
+                low_mid: 0.25,
+                mid: 0.18,
+                high: 0.35,
+            });
+            incoming.set_stem_gains(StemGains::silent());
+            incoming.set_filter(0.58);
+            if start_immediately {
+                incoming.play();
+            }
+            prev
+        };
+        if let Some(prev) = prev_track {
+            self.retired_tracks.push(prev);
+        }
 
         self.tracks_played += 1;
         self.last_kind = kind;
@@ -884,10 +942,12 @@ impl AutoDjEngine {
             reason,
             start_beat: self.total_beats,
             total_beats,
+            bridge_beats: f64::from(beat_in_bar) + beat_phase,
             start_bpm: self.master_bpm,
             target_bpm,
             from_root_hz,
             to_root_hz,
+            incoming_started: start_immediately,
             fl_loop_engaged: false,
             roll_halved: false,
             bass_swapped: false,
@@ -1053,7 +1113,7 @@ impl AutoDjEngine {
         self.live_pre_drop_cut = pre_drop_cut;
     }
 
-    fn update_transition(&mut self) {
+    fn update_transition(&mut self, drum_phase: f64, drum_beat_in_bar: u8) {
         let Some(mut tr) = self.transition.take() else {
             self.update_smart_cruise_kick();
             return;
@@ -1063,14 +1123,22 @@ impl AutoDjEngine {
         let p = (elapsed / tr.total_beats).clamp(0.0, 1.0) as f32;
 
         // Tempo glide:
-        // - In DrumBridgeDrop, finish the tempo ramp during Bars 1-8 (p = 0.0..0.50) while NO vocals are active
-        //   so incoming vocals enter at a rock-steady natural tempo with ZERO pitch drift!
+        // - In DrumBridgeDrop, glide BPM purely during Phase 2 Bars 5-6 (p = 0.22..0.37) while Track 1 is
+        //   stripped to dub echo and Track 2 hasn't started yet! So BOTH tracks play 100% locked at their natural groove!
         // - In HarmonicBlend / Wordplay, glide smoothly across the full transition.
         let bpm_t = match tr.strategy {
-            TransitionStrategy::DrumBridgeDrop => smoothstep((p / 0.52).clamp(0.0, 1.0)),
+            TransitionStrategy::DrumBridgeDrop => smoothstep(((p - 0.20) / 0.17).clamp(0.0, 1.0)),
             _ => smoothstep(p),
         };
         self.master_bpm = tr.start_bpm + (tr.target_bpm - tr.start_bpm) * bpm_t;
+
+        // For DrumBridgeDrop: launch Track 2 cleanly on Bar 7 (p >= 0.375) AFTER master_bpm has reached target_bpm!
+        if !tr.incoming_started && p >= 0.375 {
+            let in_deck = self.deck_mut(tr.to_deck);
+            in_deck.align_to_beat_and_bar(drum_phase, drum_beat_in_bar);
+            in_deck.play();
+            tr.incoming_started = true;
+        }
 
         let pad_hz = tr.from_root_hz + (tr.to_root_hz - tr.from_root_hz) * smoothstep(p);
         let pad_max = self.config.harmonic_drone_glue;

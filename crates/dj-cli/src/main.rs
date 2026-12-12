@@ -201,6 +201,8 @@ fn run_live(args: &[String]) {
         local_mode: is_local_mode,
         prefetch: Default::default(),
         pending_mood_change: None,
+        cached_json: String::new(),
+        cached_at: None,
     }));
 
     if !no_ui {
@@ -403,10 +405,15 @@ fn run_live(args: &[String]) {
             }
         }
 
-        let (snap, active_track) = match engine.lock() {
-            Ok(guard) => (guard.snapshot(), guard.active_track_copy()),
+        let (snap, active_track, _retired_off_audio_thread) = match engine.lock() {
+            Ok(mut guard) => (
+                guard.snapshot(),
+                guard.active_track_copy(),
+                guard.drain_retired_tracks(),
+            ),
             Err(_) => continue,
         };
+        drop(_retired_off_audio_thread);
 
         if let Ok(mut depth) = engine_queue_depth.lock() {
             *depth = snap.queued_count;

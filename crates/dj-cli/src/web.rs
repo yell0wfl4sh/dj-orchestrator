@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dj_audio::mixer::{
     AutoDjEngine, DeckSnapshot, MixerSnapshot, QueuedTrackInfo, TransitionPhase,
@@ -25,6 +25,9 @@ pub struct BoothControl {
     pub local_mode: bool,
     pub prefetch: PrefetchState,
     pub pending_mood_change: Option<String>,
+    /// Shared serialized UI JSON cache (refreshed at <= 20 Hz so multiple browser tabs never starve audio!).
+    pub cached_json: String,
+    pub cached_at: Option<Instant>,
 }
 
 #[derive(Debug, Serialize)]
@@ -355,13 +358,26 @@ fn stream_sse(stream: &mut TcpStream, booth: &Arc<Mutex<BoothControl>>) {
         if stream.write_all(msg.as_bytes()).is_err() || stream.flush().is_err() {
             break;
         }
-        thread::sleep(Duration::from_millis(33));
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
 fn serialize_state(booth: &Arc<Mutex<BoothControl>>) -> String {
+    // Return cached JSON if refreshed within the last 45 ms (~22 Hz max lock rate across ALL clients!)
+    if let Ok(ctx) = booth.lock() {
+        if let Some(ts) = ctx.cached_at {
+            if ts.elapsed() < Duration::from_millis(45) && !ctx.cached_json.is_empty() {
+                return ctx.cached_json.clone();
+            }
+        }
+    }
     let payload = build_payload(booth);
-    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
+    let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    if let Ok(mut ctx) = booth.lock() {
+        ctx.cached_json = json.clone();
+        ctx.cached_at = Some(Instant::now());
+    }
+    json
 }
 
 fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {

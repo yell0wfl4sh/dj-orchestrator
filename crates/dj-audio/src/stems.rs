@@ -211,6 +211,10 @@ impl BeatGrid {
 
 #[derive(Debug, Deserialize)]
 struct StemAnalysisJson {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    source_file: String,
     bpm: f32,
     first_beat_secs: f64,
     beat_times: Vec<f64>,
@@ -264,6 +268,37 @@ pub fn find_stem_analyzer() -> Option<(PathBuf, PathBuf)> {
     Some((python, script))
 }
 
+/// Fast pure-Rust lookup for already-cached v3 4-stem directories (avoids spawning Python/PyTorch
+/// at all when a song's stems are already on disk -> zero CPU/GPU spike during live playback!).
+fn find_cached_stem_dir(audio_path: &Path, stems_root: &Path) -> Option<PathBuf> {
+    let target_name = audio_path.file_name()?.to_str()?;
+    let entries = fs::read_dir(stems_root).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let meta = dir.join("analysis.json");
+        if !meta.exists() {
+            continue;
+        }
+        let all_wavs = ["drums.wav", "bass.wav", "vocals.wav", "other.wav"]
+            .iter()
+            .all(|w| dir.join(w).exists());
+        if !all_wavs {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&meta) {
+            if let Ok(parsed) = serde_json::from_str::<StemAnalysisJson>(&text) {
+                if parsed.version >= 3 && parsed.source_file == target_name {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Separates (or loads from cache) real Demucs 4 stems + high-precision drum-stem beatgrid
 /// for `audio_path`, falling back cleanly to pure-Rust stereo analysis if Demucs isn't available.
 pub fn load_track_with_stems(
@@ -271,6 +306,14 @@ pub fn load_track_with_stems(
     stems_root: &Path,
     title_override: Option<String>,
 ) -> AudioResult<LoadedTrack> {
+    // 1) Instant pure-Rust cache hit — zero Python / GPU startup!
+    if let Some(cached_dir) = find_cached_stem_dir(audio_path, stems_root) {
+        if let Ok(track) = load_from_stem_dir(&cached_dir, audio_path, title_override.clone()) {
+            return Ok(track);
+        }
+    }
+
+    // 2) Otherwise invoke GPU Demucs stem separator at below-normal OS priority.
     if let Some((python, script)) = find_stem_analyzer() {
         match run_stem_analyzer(&python, &script, audio_path, stems_root) {
             Ok(stem_dir) => {
@@ -297,7 +340,18 @@ fn run_stem_analyzer(
     cmd.arg(script)
         .arg(audio_path)
         .arg("--out-dir")
-        .arg(stems_root);
+        .arg(stems_root)
+        // Limit background CPU threads so live audio & UI NEVER experience CPU starvation!
+        .env("OMP_NUM_THREADS", "2")
+        .env("MKL_NUM_THREADS", "2")
+        .env("OPENBLAS_NUM_THREADS", "2");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // BELOW_NORMAL_PRIORITY_CLASS (0x00004000) keeps background Demucs silky-non-intrusive!
+        cmd.creation_flags(0x0000_4000);
+    }
 
     // Ensure WinGet ffmpeg is visible to librosa/audioread when decoding MP3s on Windows.
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {

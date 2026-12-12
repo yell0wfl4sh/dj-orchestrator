@@ -169,10 +169,10 @@ impl AudioDeck {
         }
     }
 
-    pub fn load(&mut self, track: LoadedTrack, start_secs: f64) {
+    pub fn load(&mut self, track: LoadedTrack, start_secs: f64) -> Option<LoadedTrack> {
         let start_sample = (start_secs * f64::from(ENGINE_SAMPLE_RATE))
             .clamp(0.0, track.buffer.frames.len().saturating_sub(1) as f64);
-        self.track = Some(track);
+        let prev = self.track.replace(track);
         self.playhead = start_sample;
         self.playing = false;
         self.active_loop = None;
@@ -187,7 +187,7 @@ impl AudioDeck {
         self.vocals_deharsh_eq.reset();
         self.vocals_warm_eq.reset();
         self.vocal_comp_env = 0.0;
-        self.current_rate = 1.0;
+        self.current_rate = 0.0;
         self.vocal_gate_open = true;
         self.vocal_gate_wait_samples = 0;
         self.vocal_env_fast = 0.0;
@@ -198,6 +198,7 @@ impl AudioDeck {
         self.filter.reset();
         self.delay.set_send(0.0, 0.45);
         self.delay.reset();
+        prev
     }
 
     pub fn track(&self) -> Option<&LoadedTrack> {
@@ -498,7 +499,11 @@ impl AudioDeck {
         // Guard against single-beat rubato outliers (+-7% around track BPM) + smooth rate changes (no 0:44 seams!)
         let track_bpm = raw_local_bpm.clamp(base_bpm * 0.93, base_bpm * 1.07);
         let target_rate = (f64::from(master_bpm) / f64::from(track_bpm)).clamp(0.90, 1.10);
-        self.current_rate += (target_rate - self.current_rate) * 0.0015;
+        if self.current_rate <= 0.0 {
+            self.current_rate = target_rate;
+        } else {
+            self.current_rate += (target_rate - self.current_rate) * 0.0015;
+        }
         let rate = self.current_rate;
         let gain = track.analysis.auto_gain;
 
