@@ -172,7 +172,8 @@ impl<B: ControlBackend, S: TrackSelector> DjOrchestrator<B, S> {
         self.cue_track(deck_id, opening_track)?;
 
         let eq = EqState::neutral();
-        self.backend.execute(ControlCommand::SetEq { deck: deck_id, eq })?;
+        self.backend
+            .execute(ControlCommand::SetEq { deck: deck_id, eq })?;
         self.backend.execute(ControlCommand::SetFader {
             deck: deck_id,
             level: 1.0,
@@ -181,7 +182,8 @@ impl<B: ControlBackend, S: TrackSelector> DjOrchestrator<B, S> {
         let cf_pos = crossfader_for_deck(deck_id);
         self.backend
             .execute(ControlCommand::SetCrossfader { position: cf_pos })?;
-        self.backend.execute(ControlCommand::Play { deck: deck_id })?;
+        self.backend
+            .execute(ControlCommand::Play { deck: deck_id })?;
 
         let deck = self
             .decks
@@ -229,9 +231,9 @@ impl<B: ControlBackend, S: TrackSelector> DjOrchestrator<B, S> {
         let target_energy = self.config.energy_curve.target_at(progress);
 
         let candidates: Vec<&TrackMetadata> = self.library.values().collect();
-        let Some(scored) = self
-            .selector
-            .select_next(&current_track, &candidates, &self.played, target_energy)
+        let Some(scored) =
+            self.selector
+                .select_next(&current_track, &candidates, &self.played, target_energy)
         else {
             return Ok(None);
         };
@@ -290,9 +292,8 @@ impl<B: ControlBackend, S: TrackSelector> DjOrchestrator<B, S> {
             deck: plan.to_deck,
             eq: incoming_initial_eq,
         })?;
-        self.backend.execute(ControlCommand::Play {
-            deck: plan.to_deck,
-        })?;
+        self.backend
+            .execute(ControlCommand::Play { deck: plan.to_deck })?;
         self.backend.execute(ControlCommand::TriggerTransition {
             from: plan.from_deck,
             to: plan.to_deck,
@@ -336,7 +337,8 @@ impl<B: ControlBackend, S: TrackSelector> DjOrchestrator<B, S> {
         self.crossfader = new_cf;
         self.active_deck = Some(plan.to_deck);
         self.played.insert(plan.incoming_track.clone());
-        self.events.push(OrchestratorEvent::TransitionExecuted { plan });
+        self.events
+            .push(OrchestratorEvent::TransitionExecuted { plan });
 
         Ok(())
     }
