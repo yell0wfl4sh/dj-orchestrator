@@ -1,0 +1,17 @@
+[package]
+name = "dj-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Real-time DJ audio engine: BPM/key analysis, 4-band LR4 isolator, FL beat slicer/kick looper, KI/KI-style transitions, and live playback"
+
+[features]
+default = ["live-audio"]
+live-audio = ["dep:cpal"]
+
+[dependencies]
+dj-core = { path = "../dj-core" }
+symphonia = { version = "0.5", features = ["mp3", "wav", "flac", "ogg", "aac", "isomp4", "pcm"] }
+hound = "3.5"
+cpal = { version = "0.15", optional = true }

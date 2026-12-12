@@ -2,12 +2,14 @@
 resolver = "2"
 members = [
     "crates/dj-core",
+    "crates/dj-audio",
+    "crates/dj-curator",
     "crates/dj-adapters",
     "crates/dj-cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["Yash Agrawal"]

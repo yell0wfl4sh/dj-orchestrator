@@ -4,12 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "CLI entrypoint and simulator for dj-orchestrator"
+description = "Live AI DJ orchestrator CLI: mood-based 5-track prefetch, beat-synced FL/KI-KI mixing, offline WAV rendering, and dry-run simulation"
 
 [[bin]]
 name = "dj-orchestrator"
 path = "src/main.rs"
 
+[features]
+default = ["live-audio"]
+live-audio = ["dj-audio/live-audio"]
+
 [dependencies]
 dj-core = { path = "../dj-core" }
+dj-audio = { path = "../dj-audio" }
+dj-curator = { path = "../dj-curator" }
 dj-adapters = { path = "../dj-adapters" }
