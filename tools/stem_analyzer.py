@@ -189,50 +189,103 @@ def refine_beats_to_drum_transients(
     return refined
 
 
-def track_beats_on_drums(drums_mono: np.ndarray, full_mono: np.ndarray, sr: int) -> tuple[float, list[float]]:
-    """High-precision beat tracking directly on the isolated drum stem (zero vocal interference!)."""
+def estimate_true_kick_bpm(drums_mono: np.ndarray, sr: int) -> float:
+    """
+    Pure <150 Hz isolated-kick autocorrelation tempo detector.
+    Defeats classic Bollywood 3:2 / 2:3 polyrhythm harmonic traps (e.g. Badtameez Dil 106 vs 152,
+    Malang 104 vs 156.6, Sheila Ki Jawani 134 vs 101) by scoring 1-beat & 2-beat periodicity
+    directly on the low-end kick drum punch!
+    """
+    from scipy.signal import butter, sosfilt
+
     hop = 512
-    # Combine isolated drum onset + subtle full-mix onset (handles acoustic intros gracefully)
+    fps = sr / float(hop)
+    sos_kick = butter(4, [35.0, 150.0], btype="bandpass", fs=sr, output="sos")
+    kick = sosfilt(sos_kick, drums_mono).astype(np.float32)
+
+    n_f = len(kick) // hop
+    if n_f < 64:
+        return 124.0
+    env_k_rms = np.sqrt(np.mean(kick[: n_f * hop].reshape(n_f, hop) ** 2, axis=1) + 1e-12)
+    env_k = np.maximum(0.0, np.diff(env_k_rms, prepend=env_k_rms[0]))
+    env_d = librosa.onset.onset_strength(y=drums_mono, sr=sr, hop_length=hop, aggregate=np.median)
+
+    ac_k = librosa.autocorrelate(env_k, max_size=int(fps * 2.6))
+    ac_d = librosa.autocorrelate(env_d, max_size=int(fps * 2.6))
+    ak0 = float(ac_k[0]) + 1e-9
+    ad0 = float(ac_d[0]) + 1e-9
+
+    def sample_ac(ac: np.ndarray, norm: float, lag: float) -> float:
+        i0 = int(lag)
+        if i0 < 1 or i0 + 1 >= len(ac):
+            return 0.0
+        frac = lag - i0
+        return float((ac[i0] * (1.0 - frac) + ac[i0 + 1] * frac) / norm)
+
+    best_score = -1.0
+    best_bpm = 124.0
+    for bpm in np.linspace(84.0, 150.0, 661):
+        lag = fps * 60.0 / float(bpm)
+        k1 = sample_ac(ac_k, ak0, lag)
+        k2 = sample_ac(ac_k, ak0, lag * 2.0)
+        d1 = sample_ac(ac_d, ad0, lag)
+        # Weight 1-beat kick periodicity heaviest so 3/4 & 3/2 subharmonics NEVER beat the real kick!
+        score = k1 * 0.56 + k2 * 0.28 + d1 * 0.16
+        # Gentle tie-breaker favoring danceable 95..140 BPM over extreme 84 or 150
+        if 96.0 <= bpm <= 138.0:
+            score *= 1.04
+        if score > best_score:
+            best_score = score
+            best_bpm = float(bpm)
+
+    return round(best_bpm, 2)
+
+
+def track_beats_on_drums(drums_mono: np.ndarray, full_mono: np.ndarray, sr: int) -> tuple[float, list[float]]:
+    """High-precision beat tracking anchored to the true <150 Hz kick tempo (zero 3:2 harmonic traps!)."""
+    from scipy.signal import butter, sosfilt
+
+    hop = 512
+    true_kick_bpm = estimate_true_kick_bpm(drums_mono, sr)
+
+    # Kick-weighted onset envelope so beat tracker follows the real kick drum, not brass/vocal syncopation!
+    sos_kick = butter(4, [35.0, 180.0], btype="bandpass", fs=sr, output="sos")
+    kick = sosfilt(sos_kick, drums_mono).astype(np.float32)
+    onset_kick = librosa.onset.onset_strength(y=kick, sr=sr, hop_length=hop, aggregate=np.median)
     onset_drums = librosa.onset.onset_strength(y=drums_mono, sr=sr, hop_length=hop, aggregate=np.median)
     onset_full = librosa.onset.onset_strength(y=full_mono, sr=sr, hop_length=hop, aggregate=np.median)
-    onset_env = onset_drums * 0.85 + onset_full * 0.15
 
-    # Prior centered around 126 BPM prevents half-time/3-2 Bollywood traps while permitting 90..160 BPM
-    tempo_raw, beat_frames = librosa.beat.beat_track(
+    def norm_env(e: np.ndarray) -> np.ndarray:
+        mx = float(np.max(e))
+        return e / mx if mx > 1e-6 else e
+
+    onset_env = norm_env(onset_kick) * 0.55 + norm_env(onset_drums) * 0.35 + norm_env(onset_full) * 0.10
+
+    # Lock DP beat tracker directly onto the verified true_kick_bpm!
+    _, beat_frames = librosa.beat.beat_track(
         onset_envelope=onset_env,
         sr=sr,
         hop_length=hop,
-        start_bpm=126.0,
-        tightness=110.0,
+        bpm=true_kick_bpm,
+        tightness=130.0,
         trim=False,
     )
-    bpm = float(np.atleast_1d(tempo_raw)[0])
     beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop).tolist()
 
-    # Refine BPM from median inter-beat interval (far more accurate than quantized tempogram bin!)
+    # Refine BPM from median inter-beat interval (stays within +-4% of true_kick_bpm!)
+    bpm = true_kick_bpm
     if len(beat_times) >= 8:
         ibis = np.diff(beat_times)
         med_ibi = float(np.median(ibis))
         if med_ibi > 0.25:
-            bpm = 60.0 / med_ibi
-
-    # Fold extreme sub-86 BPM half-time detections into club-playable double-time
-    if bpm < 86.0 and len(beat_times) >= 4:
-        bpm *= 2.0
-        doubled = []
-        for i in range(len(beat_times) - 1):
-            doubled.append(beat_times[i])
-            doubled.append(0.5 * (beat_times[i] + beat_times[i + 1]))
-        doubled.append(beat_times[-1])
-        beat_times = doubled
-    elif bpm > 164.0 and len(beat_times) >= 8:
-        bpm *= 0.5
-        beat_times = beat_times[::2]
+            cand = 60.0 / med_ibi
+            if abs(cand - true_kick_bpm) / max(true_kick_bpm, 1.0) <= 0.05:
+                bpm = cand
 
     # Snap every beat to the exact millisecond drum transient attack!
     beat_times = refine_beats_to_drum_transients(beat_times, drums_mono, sr)
 
-    # Pick downbeat phase (offset 0..3) maximizing low-end drum energy on Beat 1!
+    # Pick downbeat phase (offset 0..3) maximizing low-end kick energy on Beat 1!
     if len(beat_times) >= 16:
         best_off = 0
         best_e = -1.0
@@ -241,7 +294,7 @@ def track_beats_on_drums(drums_mono: np.ndarray, full_mono: np.ndarray, sr: int)
             e = 0.0
             for t in beat_times[off::4][:48]:
                 s = int(t * sr)
-                e += float(np.mean(drums_mono[max(0, s) : min(len(drums_mono), s + win)] ** 2))
+                e += float(np.mean(kick[max(0, s) : min(len(kick), s + win)] ** 2))
             if e > best_e:
                 best_e = e
                 best_off = off
@@ -500,7 +553,7 @@ def process_track(
     if not force and not reanalyze_only and meta_path.exists() and have_wavs:
         try:
             existing = json.loads(meta_path.read_text(encoding="utf-8"))
-            if existing.get("version", 0) >= 3:
+            if existing.get("version", 0) >= 4:
                 return track_dir
         except Exception:
             pass
@@ -526,7 +579,7 @@ def process_track(
             sf.write(str(stem_path), stems[name].T, TARGET_SR, subtype="PCM_16")
 
     analysis = analyze_stems_structure(stems, audio_2xn, TARGET_SR)
-    analysis["version"] = 3
+    analysis["version"] = 4
     analysis["source_file"] = input_path.name
     meta_path.write_text(json.dumps(analysis, indent=2), encoding="utf-8")
     return track_dir

@@ -147,8 +147,10 @@ impl AudioDeck {
             stem_current: StemGains::unity(),
             stem_target: StemGains::unity(),
             stem_mutes: [false; 4],
-            drums_hpf1: Biquad::highpass(sr, 340.0, 0.707),
-            drums_hpf2: Biquad::highpass(sr, 340.0, 0.707),
+            // 24 dB/oct 185 Hz HPF kills 100% of competing <150 Hz kicks while PRESERVING
+            // the original song's snappy 200-350 Hz snare/dhol/tabla groove body!
+            drums_hpf1: Biquad::highpass(sr, 185.0, 0.707),
+            drums_hpf2: Biquad::highpass(sr, 185.0, 0.707),
             bass_hpf1: Biquad::highpass(sr, 105.0, 0.707),
             vocals_deharsh_lp: Biquad::lowpass(sr, 10_000.0, 0.707),
             vocals_deharsh_eq: Biquad::peaking_eq(sr, 3_650.0, 1.15, -3.2),

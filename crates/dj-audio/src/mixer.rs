@@ -1079,11 +1079,11 @@ impl AutoDjEngine {
             // - Smooth 12 dB/oct 105 Hz HPF on `bass` (keeps warm 115-240 Hz fuzz/funk body, <100 Hz pure for 909 + rumble!)
             // - Compressed + de-harshed `vocals` tucked cleanly into the groove (0.94) so drums & vocals share weight!
             let drums_top_gain = if pre_drop_cut {
-                0.35
+                0.38
             } else if kick_dom >= 0.50 {
-                0.48
+                0.64
             } else {
-                0.56
+                0.68
             };
             deck.set_bands(BandGains::unity());
             deck.set_stem_gains(StemGains {
@@ -1206,7 +1206,6 @@ impl AutoDjEngine {
         _pad_hz: f32,
         pad_max: f32,
     ) {
-        let fl_beats = self.config.fl_loop_beats;
         let bed_max = self
             .config
             .techno_bed_intensity
@@ -1270,53 +1269,44 @@ impl AutoDjEngine {
                 .set_target_with_filter(target_pad_hz, bridge_pad_max * 0.25 * t, 0.15);
         } else if p < 0.50 {
             // PHASE 2 (Bars 5-8): HYPNOTIC BERLIN BRIDGE + TEMPO GLIDE + EARLY HOOK TEASE (BAR 7)!
+            // No stuck-CD outgoing drum loop here: Track 1 exits cleanly through dotted-8th dub echo
+            // while the Berlin 909 + saturated rumble + dark incoming-key tension pulse carries the floor!
             tr.phase = TransitionPhase::FlKickLoopBreak;
             let t = (p - 0.25) / 0.25;
-
-            if !tr.fl_loop_engaged {
-                let clean_anchor = if self.deck_ref(tr.from_deck).has_stems() {
-                    None
-                } else if self.rules.loop_clean_instrumental_tune {
-                    self.deck_ref(tr.from_deck)
-                        .track()
-                        .map(|tk| tk.analysis.clean_loop_secs)
-                } else {
-                    None
-                };
-                self.deck_mut(tr.from_deck)
-                    .engage_fl_tune_loop(clean_anchor, fl_beats, 0.35);
-                tr.fl_loop_engaged = true;
-            }
+            tr.fl_loop_engaged = true;
 
             let out_deck = self.deck_mut(tr.from_deck);
-            out_deck.set_fader((0.85 - 0.70 * t).max(0.12));
-            out_deck.set_loop_kick_isolation(0.35 + 0.35 * t);
+            out_deck.set_fader((0.75 * (1.0 - t * 1.4)).max(0.0));
             out_deck.set_stem_gains(StemGains {
-                drums: 0.48 * (1.0 - 0.75 * t),
+                drums: (0.42 * (1.0 - t * 1.8)).max(0.0),
                 bass: 0.0,
                 vocals: 0.0,
                 other: 0.0,
                 drums_kick_cut: true,
                 bass_sub_cut: true,
             });
-            out_deck.set_filter(0.32 + 0.42 * t);
-            // Let Track 1's dub vocal echo tail float dreamily across Bars 5-7 before fading!
-            out_deck.set_delay(0.30 * (1.0 - t), 0.66 - 0.24 * t, master_bpm);
+            out_deck.set_filter(0.38 + 0.45 * t);
+            // Let Track 1's dub vocal echo tail float dreamily across Bars 5-7 before dissolving!
+            out_deck.set_delay(0.28 * (1.0 - t), 0.66 - 0.24 * t, master_bpm);
 
-            // Incoming brings crisp rhythm tops immediately + filtered guitar/melody hook by Bar 7 (t >= 0.48)!
-            let hook_tease = ((t - 0.48) / 0.52).clamp(0.0, 1.0);
+            // Incoming starts at Bar 7 (t >= 0.50, AFTER BPM glide finished!) with filtered hook + percussion!
+            let hook_tease = ((t - 0.50) / 0.50).clamp(0.0, 1.0);
             let in_deck = self.deck_mut(tr.to_deck);
-            in_deck.set_fader(0.45 + 0.45 * t);
+            in_deck.set_fader(if t < 0.48 {
+                0.0
+            } else {
+                0.55 + 0.38 * hook_tease
+            });
             in_deck.set_bands(BandGains::unity());
             in_deck.set_stem_gains(StemGains {
-                drums: 0.50 * t,
+                drums: 0.58 * hook_tease,
                 bass: 0.0,
                 vocals: 0.0,
-                other: 0.52 * hook_tease,
+                other: 0.62 * hook_tease,
                 drums_kick_cut: true,
                 bass_sub_cut: true,
             });
-            in_deck.set_filter(0.54 - 0.26 * t);
+            in_deck.set_filter(0.50 - 0.24 * hook_tease);
 
             // Dark Berlin hypnotic synth pulse opens its filter across the bridge, gluing both worlds!
             self.bridge_pad.set_target_with_filter(
@@ -1608,7 +1598,7 @@ impl AutoDjEngine {
             };
 
             if !tr.roll_halved && t >= 0.50 {
-                self.deck_mut(tr.from_deck).halve_active_loop();
+                // Keep the 2-bar instrumental loop smooth (never stutter-halve into a skipping CD!)
                 tr.roll_halved = true;
             }
 

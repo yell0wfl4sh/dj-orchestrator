@@ -290,7 +290,7 @@ fn find_cached_stem_dir(audio_path: &Path, stems_root: &Path) -> Option<PathBuf>
         }
         if let Ok(text) = fs::read_to_string(&meta) {
             if let Ok(parsed) = serde_json::from_str::<StemAnalysisJson>(&text) {
-                if parsed.version >= 3 && parsed.source_file == target_name {
+                if parsed.version >= 4 && parsed.source_file == target_name {
                     return Some(dir);
                 }
             }
