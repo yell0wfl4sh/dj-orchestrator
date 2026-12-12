@@ -1,0 +1,10 @@
+[package]
+name = "dj-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Hardware and software control adapters (MIDI, OSC, audio engine) for dj-orchestrator"
+
+[dependencies]
+dj-core = { path = "../dj-core" }

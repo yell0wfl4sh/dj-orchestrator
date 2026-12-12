@@ -1,0 +1,15 @@
+[package]
+name = "dj-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CLI entrypoint and simulator for dj-orchestrator"
+
+[[bin]]
+name = "dj-orchestrator"
+path = "src/main.rs"
+
+[dependencies]
+dj-core = { path = "../dj-core" }
+dj-adapters = { path = "../dj-adapters" }

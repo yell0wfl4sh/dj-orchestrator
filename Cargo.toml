@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dj-core",
+    "crates/dj-adapters",
+    "crates/dj-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Yash Agrawal"]
