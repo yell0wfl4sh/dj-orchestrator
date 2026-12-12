@@ -322,7 +322,9 @@ fn push_ready(
 
 /// Downloads a single track (90s–9min) matching `query` via `yt-dlp` into `out_dir`.
 fn download_track_via_ytdlp(query: &str, out_dir: &Path) -> Result<Option<PathBuf>, String> {
-    let ytdlp = resolve_ytdlp_binary();
+    let ytdlp = resolve_binary("yt-dlp.exe", "yt-dlp");
+    let ffmpeg_dir =
+        resolve_binary_path("ffmpeg.exe").and_then(|p| p.parent().map(Path::to_path_buf));
     let template = out_dir
         .join("%(title).80B [%(id)s].%(ext)s")
         .to_string_lossy()
@@ -345,23 +347,12 @@ fn download_track_via_ytdlp(query: &str, out_dir: &Path) -> Result<Option<PathBu
         "after_move:filepath",
         "-o",
         &template,
-        &search_arg,
     ]);
 
-    // Ensure ffmpeg directory is visible if winget just installed it into WinGet Links.
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let winget_links = PathBuf::from(local_app)
-            .join("Microsoft")
-            .join("WinGet")
-            .join("Links");
-        if winget_links.exists() {
-            let current_path = std::env::var("PATH").unwrap_or_default();
-            cmd.env(
-                "PATH",
-                format!("{};{}", winget_links.display(), current_path),
-            );
-        }
+    if let Some(dir) = &ffmpeg_dir {
+        cmd.args(["--ffmpeg-location", &dir.to_string_lossy()]);
     }
+    cmd.arg(&search_arg);
 
     let output = cmd
         .output()
@@ -391,18 +382,44 @@ fn download_track_via_ytdlp(query: &str, out_dir: &Path) -> Result<Option<PathBu
     Ok(None)
 }
 
-fn resolve_ytdlp_binary() -> String {
+fn resolve_binary(win_exe: &str, fallback: &str) -> String {
+    resolve_binary_path(win_exe)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn resolve_binary_path(exe_name: &str) -> Option<PathBuf> {
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let winget_bin = PathBuf::from(local_app)
-            .join("Microsoft")
-            .join("WinGet")
-            .join("Links")
-            .join("yt-dlp.exe");
-        if winget_bin.exists() {
-            return winget_bin.to_string_lossy().to_string();
+        let winget_root = PathBuf::from(local_app).join("Microsoft").join("WinGet");
+        let link = winget_root.join("Links").join(exe_name);
+        if link.exists() {
+            return Some(link);
+        }
+        let packages = winget_root.join("Packages");
+        if let Some(found) = find_file_bounded(&packages, exe_name, 3) {
+            return Some(found);
         }
     }
-    "yt-dlp".to_string()
+    None
+}
+
+fn find_file_bounded(dir: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.eq_ignore_ascii_case(target_name) {
+                    return Some(path);
+                }
+            }
+        } else if path.is_dir() && max_depth > 0 {
+            if let Some(found) = find_file_bounded(&path, target_name, max_depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 /// Scans a local folder for audio files, decodes & analyzes them, and sorts them into a
