@@ -6,7 +6,7 @@ use dj_core::rules::DjRules;
 use dj_core::track::CamelotKey;
 
 use crate::analysis::camelot_root_hz;
-use crate::deck_player::{AudioDeck, LoadedTrack};
+use crate::deck_player::{AudioDeck, DeckPlaybackParams, LoadedTrack};
 use crate::dsp::{BandGains, Biquad, MasterGlueBus, MasterLimiter};
 use crate::slicer::{HarmonicBridgePad, TechnoDrumBed};
 use crate::stems::{ArrangementSection, StemGains, StemWaveforms};
@@ -168,6 +168,10 @@ struct ActiveTransition {
     bridge_beats: f64,
     start_bpm: f32,
     target_bpm: f32,
+    incoming_start_p: f32,
+    /// When `true`, outgoing vocals exited cleanly on an instrumental breath at transition start,
+    /// so Phase 1 latches `out_deck.vocals = 0.0` (NEVER letting a fresh verse start & get sliced!).
+    out_vocals_muted_cleanly: bool,
     from_root_hz: f32,
     to_root_hz: f32,
     incoming_started: bool,
@@ -222,6 +226,7 @@ pub struct DeckSnapshot {
     pub playing: bool,
     pub looping: bool,
     pub has_stems: bool,
+    pub playback_rate: f64,
     pub stem_gains: StemGains,
     pub stem_mutes: [bool; 4],
     pub sections: Vec<ArrangementSection>,
@@ -498,7 +503,11 @@ impl AutoDjEngine {
                 track.analysis.first_beat_secs
             };
             let start = track.beat_grid.snap_to_bar(raw_start);
-            self.master_bpm = clamp_bpm_to_window(track.analysis.bpm, self.config.bpm_window);
+            self.master_bpm = clamp_bpm_to_window(
+                track.analysis.bpm,
+                self.config.bpm_window,
+                self.rules.max_vocal_pitch_shift_pct,
+            );
             let (_, lyrics_heavy) = self.rules.cruise_budget_secs(track.analysis.vocal_density);
             self.last_reason = if lyrics_heavy {
                 format!(
@@ -726,19 +735,50 @@ impl AutoDjEngine {
         // Update Seamless / DrumBridge / Wordplay choreography OR full-time Smart Live Kick Remix engine.
         self.update_transition(drum_phase, drum_beat_in_bar);
 
-        // Mix Deck A + Deck B (with tiered per-stem FL sidechain: bass ducks 85%, vocals stay crisp!)
-        // + Punchy 909/Rumble Techno Rack + Key-Locked Harmonic Bridge Pad -> Shared Mixbus Glue -> Limiter.
+        // Mix Deck A + Deck B with independent locked deck BPMs (ZERO vocal pitch-glide!)
+        // + Pure Studio Vocal Bus (zero vocal sidechain, vocal filter bypass)
+        // + Punchy 909/Rumble Techno Rack + Subtle Warm Sine Pad -> Transparent Glue -> Limiter.
         let sc = if self.live_pre_drop_cut {
             0.0
         } else {
             self.live_sidechain_depth
         };
-        let a = self
-            .deck_a
-            .next_frame_with_sidechain(self.master_bpm, sc, drum_phase);
-        let b = self
-            .deck_b
-            .next_frame_with_sidechain(self.master_bpm, sc, drum_phase);
+
+        // Lock each deck's BPM independently during DrumBridgeDrop & Wordplay so neither outgoing
+        // nor incoming vocals EVER experience a pitch-bend while master_bpm glides on the bridge!
+        let (deck_a_bpm, deck_b_bpm) = match &self.transition {
+            Some(tr)
+                if matches!(
+                    tr.strategy,
+                    TransitionStrategy::DrumBridgeDrop | TransitionStrategy::AcapellaWordplay
+                ) =>
+            {
+                match tr.from_deck {
+                    DeckId::A | DeckId::C => (tr.start_bpm, tr.target_bpm),
+                    DeckId::B | DeckId::D => (tr.target_bpm, tr.start_bpm),
+                }
+            }
+            _ => (self.master_bpm, self.master_bpm),
+        };
+
+        let base_params = DeckPlaybackParams {
+            deck_bpm: self.master_bpm,
+            sidechain_depth: sc,
+            drum_phase,
+            max_vocal_pitch_shift_pct: self.rules.max_vocal_pitch_shift_pct,
+            vocal_sidechain_amount: self.rules.vocal_sidechain_amount,
+            vocal_filter_bypass: self.rules.vocal_filter_bypass,
+            vocal_glide_lock: self.rules.vocal_glide_lock,
+            vocal_air_hz: self.rules.vocal_air_hz,
+        };
+        let a = self.deck_a.next_frame_with_params(DeckPlaybackParams {
+            deck_bpm: deck_a_bpm,
+            ..base_params
+        });
+        let b = self.deck_b.next_frame_with_params(DeckPlaybackParams {
+            deck_bpm: deck_b_bpm,
+            ..base_params
+        });
 
         let bed = self
             .drum_bed
@@ -773,6 +813,7 @@ impl AutoDjEngine {
         let current_vocal = current_track.analysis.vocal_density;
         let in_chorus = current_track.analysis.is_in_chorus(pos);
         let vocal_active = current_track.analysis.is_vocal_active(pos);
+        let current_vocal_bar = current_track.analysis.vocal_level_at(pos);
 
         let played_beats = (self.total_beats - self.current_track_started_beat).max(0.0);
         let played_secs = played_beats * (60.0 / f64::from(self.master_bpm.max(60.0)));
@@ -836,25 +877,28 @@ impl AutoDjEngine {
             DeckId::A
         };
 
-        let bars = match kind {
-            TransitionKind::SeamlessThread => self.config.transition_bars.max(8),
-            TransitionKind::WordplaySurprise => self.rules.wordplay_pivot_bars.clamp(4, 16),
-        };
-        let total_beats = f64::from(bars * 4);
+        let out_vocals_muted_cleanly =
+            current_vocal_bar < 0.25 && kind != TransitionKind::WordplaySurprise;
 
-        let target_bpm = clamp_bpm_to_window(next_track.analysis.bpm, self.config.bpm_window);
+        let target_bpm = clamp_bpm_to_window(
+            next_track.analysis.bpm,
+            self.config.bpm_window,
+            self.rules.max_vocal_pitch_shift_pct,
+        );
         let from_root_hz = camelot_root_hz(current_key);
         let to_root_hz = camelot_root_hz(next_track.analysis.key);
         let key_compat = current_key.compatibility_with(next_track.analysis.key);
-        let bpm_gap = (next_track.analysis.bpm - self.master_bpm).abs();
+        let bpm_gap_pct = (target_bpm - self.master_bpm).abs() / self.master_bpm.max(60.0);
+        let max_blend_pct = (self.rules.max_vocal_pitch_shift_pct / 100.0).clamp(0.0, 0.03);
+        let needs_bpm_glide = bpm_gap_pct > 0.015;
 
-        // Intelligent FL-Studio Strategy Decision:
-        // - Compatible keys (>= 0.65) & close tempo (<= 6.5 BPM) -> HARMONIC MELODY BLEND
-        // - Clashing keys (< 0.65) or wide BPM shift -> DRUM-BRIDGE DROP (glides BPM BEFORE Track 2 plays!)
+        // Intelligent Vocal-Safe Strategy Decision:
+        // - Compatible keys (>= 0.65) & tempo within vocal-safe cap (<= max_vocal_pitch_shift_pct) -> HARMONIC MELODY BLEND
+        // - Clashing keys (< 0.65) or wider BPM shift -> DRUM-BRIDGE DROP (glides BPM ONLY on vocal-free bridge!)
         let strategy = match kind {
             TransitionKind::WordplaySurprise => TransitionStrategy::AcapellaWordplay,
             TransitionKind::SeamlessThread => {
-                if key_compat >= 0.65 && bpm_gap <= 6.5 {
+                if key_compat >= 0.65 && bpm_gap_pct <= max_blend_pct {
                     TransitionStrategy::HarmonicBlend
                 } else {
                     TransitionStrategy::DrumBridgeDrop
@@ -862,15 +906,33 @@ impl AutoDjEngine {
             }
         };
 
-        // Compute Pick-In point so incoming track's DROP hits right on Bar 13 Beat 1 (75% progress):
-        // - DrumBridgeDrop delays Track 2 playback until Bar 7 (37.5% progress, AFTER BPM glide finishes!)
-        //   so Track 2 plays exactly 37.5% of total_beats (6 bars) into its Drop at native rate ≈ 1.00!
-        // - HarmonicBlend / Wordplay play Track 2 from Bar 1 (75% of total_beats into its Drop).
-        let beats_to_swap = if strategy == TransitionStrategy::DrumBridgeDrop {
-            total_beats * 0.375
-        } else {
-            total_beats * 0.75
+        // Tight, musical club transition sizing:
+        // - Tempo-glide DrumBridgeDrop: 12 bars total (3 bars out + 2 bars tight BPM climb + 4 bars incoming pre-drop groove + 3 bars post-drop!).
+        //   4-bar pre-drop groove skips sparse 20s intros cleanly and slams the Chorus straight on Drop!
+        // - Key-clash close-tempo DrumBridgeDrop: 16 bars total (4 bars out + 2 bars palate-cleanser + 6 bars incoming groove + 4 bars post-drop!).
+        // - HarmonicBlend: configured `transition_bars` (default 16).
+        let bars = match strategy {
+            TransitionStrategy::DrumBridgeDrop if needs_bpm_glide => {
+                self.config.transition_bars.clamp(12, 12)
+            }
+            TransitionStrategy::AcapellaWordplay => self.rules.wordplay_pivot_bars.clamp(4, 16),
+            _ => self.config.transition_bars.max(8),
         };
+        let total_beats = f64::from(bars * 4);
+
+        let incoming_start_p = match strategy {
+            TransitionStrategy::DrumBridgeDrop => {
+                if needs_bpm_glide {
+                    // 12-bar transition: Bar 6 (p = 5/12 = 0.4167) -> exactly 4 bars (16 beats) to Bar 10 Drop Slam!
+                    5.0 / 12.0
+                } else {
+                    // 16-bar key-clash close-tempo: Bar 7 (p = 0.375) -> 2 bars clean key palate-cleanser, 6 bars incoming groove!
+                    0.375
+                }
+            }
+            TransitionStrategy::HarmonicBlend | TransitionStrategy::AcapellaWordplay => 0.0,
+        };
+        let beats_to_swap = total_beats * f64::from(0.75 - incoming_start_p);
         let next_entry = if self.rules.align_incoming_drop_to_bass_swap {
             next_track.drop_aligned_entry_secs(beats_to_swap, self.rules.skip_slow_intros)
         } else if self.rules.skip_slow_intros {
@@ -893,18 +955,24 @@ impl AutoDjEngine {
             "Phrase MixOut cue".to_string()
         };
         let key_note = format!(
-            "{} -> {} ({:.0}% match -> {})",
+            "{} -> {} ({:.0}% match, {:.1}->{:.1} BPM -> {})",
             current_key,
             next_track.analysis.key,
             key_compat * 100.0,
+            self.master_bpm,
+            target_bpm,
             strategy
         );
         let reason = format!(
-            "{trigger_note} · {key_note} · Drop-synced @ {:.0}s",
+            "{trigger_note} · {key_note} · Phrase-synced @ {:.0}s",
             next_entry
         );
 
-        let start_immediately = strategy != TransitionStrategy::DrumBridgeDrop;
+        // Lock outgoing dub delay tap time to start_bpm so BPM glides NEVER cause Doppler/zipper noise!
+        let lock_bpm = self.master_bpm;
+        self.deck_mut(from_deck).lock_delay_bpm(lock_bpm);
+
+        let start_immediately = incoming_start_p <= 0.001;
         let prev_track = {
             let incoming = self.deck_mut(to_deck);
             let prev = incoming.load(next_track, next_entry);
@@ -912,12 +980,12 @@ impl AutoDjEngine {
             incoming.snap_fader(0.0);
             incoming.set_bands(BandGains {
                 sub: 0.0,
-                low_mid: 0.25,
-                mid: 0.18,
-                high: 0.35,
+                low_mid: 0.35,
+                mid: 0.30,
+                high: 0.45,
             });
             incoming.set_stem_gains(StemGains::silent());
-            incoming.set_filter(0.58);
+            incoming.set_filter(0.32);
             if start_immediately {
                 incoming.play();
             }
@@ -945,6 +1013,8 @@ impl AutoDjEngine {
             bridge_beats: f64::from(beat_in_bar) + beat_phase,
             start_bpm: self.master_bpm,
             target_bpm,
+            incoming_start_p,
+            out_vocals_muted_cleanly,
             from_root_hz,
             to_root_hz,
             incoming_started: start_immediately,
@@ -983,6 +1053,8 @@ impl AutoDjEngine {
                 (
                     native_kick,
                     t.analysis.kick_dominance,
+                    t.analysis.bpm,
+                    t.beat_grid.tempo_jitter_ms(),
                     camelot_root_hz(t.analysis.key),
                     self.rules.pre_drop_kick_cut && t.analysis.is_pre_drop_tension_bar(pos),
                     in_beatless_intro,
@@ -994,6 +1066,8 @@ impl AutoDjEngine {
         let Some((
             native_kick,
             kick_dom,
+            track_bpm,
+            tempo_jitter_ms,
             root_hz,
             pre_drop_cut,
             in_beatless_intro,
@@ -1026,8 +1100,6 @@ impl AutoDjEngine {
             self.drum_bed.set_transition_fx(0.0, 0.0, true);
         }
 
-        // Keep the 909 + saturated Berlin rumble commanding the floor even during loud Bollywood choruses,
-        // and sustain peak ride/rumble lift during active choruses & after 10 bars!
         let played_bars =
             ((self.total_beats - self.current_track_started_beat) / 4.0).max(0.0) as f32;
         let in_chorus_now = {
@@ -1035,36 +1107,69 @@ impl AutoDjEngine {
             let pos = deck.position_secs();
             deck.track().is_some_and(|t| t.analysis.is_in_chorus(pos))
         };
-        let base_lift = ((played_bars - 10.0) / 8.0).clamp(0.0, 0.72);
+        let base_lift = ((played_bars - 10.0) / 8.0).clamp(0.0, 0.65);
         let energy_lift = if in_chorus_now {
-            base_lift.max(0.55)
+            base_lift.max(0.45)
         } else {
             base_lift
         };
 
+        // Live-human-drummer & vintage acoustic groove awareness:
+        // On high-swing live acoustic recordings (e.g. 1971 Dum Maro Dum: jitter=26.9ms, kick_dom=0.25),
+        // let our 0 ms transient-locked 909 provide warm sub-kick + subtle rumble ONLY, muting
+        // synthetic offbeat hats/claps/shakers (`perc_blend = 0.0`) so the real 1970s drumkit
+        // swings completely naturally on top!
+        let live_human_groove = tempo_jitter_ms > 22.0;
+        let slow_groove = track_bpm < 105.0;
+        let groove_fit = if live_human_groove {
+            0.72
+        } else if slow_groove {
+            0.80
+        } else {
+            1.0
+        };
         let adaptive_scale = if native_kick < 0.55 {
             1.0
         } else if native_kick < 0.78 {
             0.94
         } else {
             (1.0 - 0.14 * kick_dom).clamp(0.84, 0.94)
-        };
-        // Restore snappy 2&4 backbeat when original drums are HPF'd at 340 Hz!
-        let perc_blend = if kick_dom >= 0.50 || native_kick >= 0.62 {
-            0.48 + 0.20 * energy_lift
+        } * groove_fit;
+
+        let perc_blend = if live_human_groove {
+            0.0
+        } else if slow_groove {
+            0.22 + 0.12 * energy_lift
+        } else if kick_dom >= 0.50 || native_kick >= 0.62 {
+            0.40 + 0.16 * energy_lift
         } else {
-            0.66 + 0.18 * energy_lift
+            0.52 + 0.14 * energy_lift
         };
 
         let effective_kick = (self.rules.live_kick_drive * adaptive_scale).clamp(0.0, 1.0);
+        let effective_rumble = (self.rules.techno_rumble_amount
+            * if live_human_groove {
+                0.62
+            } else if slow_groove {
+                0.76
+            } else {
+                1.0
+            }
+            + if live_human_groove {
+                0.0
+            } else {
+                0.06 * energy_lift
+            })
+        .clamp(0.0, 0.80);
         self.drum_bed.set_perc_blend(perc_blend);
         self.drum_bed
-            .set_ride_lift(if pre_drop_cut { 0.0 } else { energy_lift });
-        self.drum_bed.configure_groove(
-            root_hz,
-            (self.rules.techno_rumble_amount + 0.08 * energy_lift).clamp(0.0, 0.85),
-            pre_drop_cut,
-        );
+            .set_ride_lift(if pre_drop_cut || live_human_groove || slow_groove {
+                0.0
+            } else {
+                energy_lift * 0.70
+            });
+        self.drum_bed
+            .configure_groove(root_hz, effective_rumble, pre_drop_cut);
         self.drum_bed.set_level(effective_kick);
 
         let carve = if pre_drop_cut {
@@ -1075,22 +1180,30 @@ impl AutoDjEngine {
         let deck = self.deck_mut(active_id);
         if deck.has_stems() {
             // TRUE FL-STUDIO 4-STEM LIVE REMIX:
-            // - 24 dB/oct 340 Hz HPF on `drums` + tucked cleanly (dhol/hi-hat spice, zero double kicks!)
-            // - Smooth 12 dB/oct 105 Hz HPF on `bass` (keeps warm 115-240 Hz fuzz/funk body, <100 Hz pure for 909 + rumble!)
-            // - Compressed + de-harshed `vocals` tucked cleanly into the groove (0.94) so drums & vocals share weight!
+            // - 24 dB/oct 185 Hz HPF on `drums` preserves snappy 200-350 Hz snare/dhol/tabla body!
+            // - On vintage live-band grooves (`live_human_groove`), keep original drums prominent (`0.92`)
+            //   so R.D. Burman's real snare/hats/congas shine over our tight 0 ms 909 sub-kick!
             let drums_top_gain = if pre_drop_cut {
-                0.38
+                if live_human_groove {
+                    0.85
+                } else {
+                    0.45
+                }
+            } else if live_human_groove {
+                0.92
+            } else if slow_groove {
+                0.80
             } else if kick_dom >= 0.50 {
-                0.64
+                0.66
             } else {
-                0.68
+                0.72
             };
             deck.set_bands(BandGains::unity());
             deck.set_stem_gains(StemGains {
                 drums: drums_top_gain,
-                bass: if pre_drop_cut { 0.25 } else { 0.88 },
-                vocals: 0.94,
-                other: 1.02,
+                bass: if pre_drop_cut { 0.35 } else { 0.90 },
+                vocals: 0.96,
+                other: 1.00,
                 drums_kick_cut: !pre_drop_cut && effective_kick > 0.18,
                 bass_sub_cut: !pre_drop_cut && effective_kick > 0.18,
             });
@@ -1108,7 +1221,7 @@ impl AutoDjEngine {
         self.live_sidechain_depth = if pre_drop_cut {
             0.0
         } else {
-            (effective_kick * self.rules.sidechain_ducking).clamp(0.0, 0.65)
+            (effective_kick * self.rules.sidechain_ducking).clamp(0.0, 0.55)
         };
         self.live_pre_drop_cut = pre_drop_cut;
     }
@@ -1122,18 +1235,32 @@ impl AutoDjEngine {
         let elapsed = (self.total_beats - tr.start_beat).max(0.0);
         let p = (elapsed / tr.total_beats).clamp(0.0, 1.0) as f32;
 
-        // Tempo glide:
-        // - In DrumBridgeDrop, glide BPM purely during Phase 2 Bars 5-6 (p = 0.22..0.37) while Track 1 is
-        //   stripped to dub echo and Track 2 hasn't started yet! So BOTH tracks play 100% locked at their natural groove!
-        // - In HarmonicBlend / Wordplay, glide smoothly across the full transition.
+        // VOCAL-SAFE TEMPO GLIDE:
+        // - DrumBridgeDrop: glide master_bpm STRICTLY during vocal-free window p=0.25..0.375
+        //   (Bars 5-6) AFTER outgoing vocals are 0.0 and BEFORE incoming starts!
+        //   (Close-tempo DrumBridgeDrop glides smoothly p=0.25..0.30 on percussion only, <=1.5%.)
+        // - HarmonicBlend: glide master_bpm STRICTLY during vocal-free Phase 2 (p=0.25..0.48),
+        //   NEVER while outgoing (p<0.25) or incoming (p>=0.50) vocals are audible!
+        // - AcapellaWordplay: hold start_bpm until Bar 13 Drop Slam (p>=0.75) so spotlighted
+        //   acapella vocals NEVER pitch-slide!
         let bpm_t = match tr.strategy {
-            TransitionStrategy::DrumBridgeDrop => smoothstep(((p - 0.20) / 0.17).clamp(0.0, 1.0)),
-            _ => smoothstep(p),
+            TransitionStrategy::DrumBridgeDrop => {
+                let glide_span = (tr.incoming_start_p - 0.25).max(0.06);
+                smoothstep(((p - 0.25) / glide_span).clamp(0.0, 1.0))
+            }
+            TransitionStrategy::HarmonicBlend => smoothstep(((p - 0.25) / 0.23).clamp(0.0, 1.0)),
+            TransitionStrategy::AcapellaWordplay => {
+                if p >= 0.75 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
         };
         self.master_bpm = tr.start_bpm + (tr.target_bpm - tr.start_bpm) * bpm_t;
 
-        // For DrumBridgeDrop: launch Track 2 cleanly on Bar 7 (p >= 0.375) AFTER master_bpm has reached target_bpm!
-        if !tr.incoming_started && p >= 0.375 {
+        // Launch Track 2 cleanly at `tr.incoming_start_p` (Bar 5 on close tempo, Bar 7 after BPM glide!)
+        if !tr.incoming_started && p >= tr.incoming_start_p {
             let in_deck = self.deck_mut(tr.to_deck);
             in_deck.align_to_beat_and_bar(drum_phase, drum_beat_in_bar);
             in_deck.play();
@@ -1147,7 +1274,7 @@ impl AutoDjEngine {
             .configure_groove(pad_hz, self.rules.techno_rumble_amount, false);
         self.drum_bed.set_transition_fx(0.0, 0.0, false);
         self.live_sidechain_depth = if self.rules.smart_kick_engine {
-            (self.drum_bed.level() * self.rules.sidechain_ducking * 0.85).clamp(0.0, 0.55)
+            (self.drum_bed.level() * self.rules.sidechain_ducking * 0.85).clamp(0.0, 0.45)
         } else {
             0.0
         };
@@ -1173,6 +1300,7 @@ impl AutoDjEngine {
             let master_bpm = self.master_bpm;
             let out_deck = self.deck_mut(tr.from_deck);
             out_deck.set_fader(0.0);
+            out_deck.unlock_delay_bpm();
             out_deck.set_delay(0.0, 0.35, master_bpm);
             out_deck.stop();
 
@@ -1180,6 +1308,7 @@ impl AutoDjEngine {
             in_deck.set_fader(1.0);
             in_deck.set_bands(BandGains::unity());
             in_deck.set_filter(0.0);
+            in_deck.unlock_delay_bpm();
 
             self.active_deck = tr.to_deck;
             self.cruising_drop_fired = true;
@@ -1193,12 +1322,13 @@ impl AutoDjEngine {
         self.transition = Some(tr);
     }
 
-    /// Key-Clash-Safe HYPNOTIC DRUM-BRIDGE DROP Transition (ZERO harmonic dissonance, ZERO dead air!):
-    /// - Phase 1 (Bars 1-4): Lush dotted-8th dub echo on Outgoing's final vocals & melody while locking heavy 909 + rumble.
-    /// - Phase 2 (Bars 5-8): Hypnotic Berlin Bridge — Outgoing dub echo dissolving + dark resonant pulse tuned to
-    ///   INCOMING'S key (`tr.to_root_hz`) + vocal-free tempo glide + Incoming guitar/melody hook teasing in by Bar 7!
-    /// - Phase 3 (Bars 9-12): Full Incoming hook & complete pre-drop vocal phrase (zero chopped words!) -> dark sweep -> Bar 12 breathless cut!
-    /// - Phase 4 (Bars 13-16): Bar 13 Beat 1 CHEST-CAVING SUB DROP SLAM + Peak-Time 909/Rumble/Ride Lift!
+    /// Tight, Vocal-Pure, Key-Clash-Safe DRUM-BRIDGE DROP Transition (ZERO vocal pitch-bend, ZERO 12s dead air!):
+    /// - Phase 1 (Bars 1-4): Outgoing finishes singing naturally with ZERO vocal filter & BPM-locked warm echo.
+    /// - Phase 2 (Bars 5-8):
+    ///   - Close tempo (<= 1.5%): Incoming instrumental hook enters right at Bar 5 (0s dead air!) as outgoing dissolves.
+    ///   - Tempo climb/drop (> 1.5%): Tight 2-bar vocal-free BPM glide (Bars 5-6), then Incoming enters FULL at Bar 7!
+    /// - Phase 3 (Bars 9-12): Full open unfiltered Incoming groove & natural vocal phrase -> crisp 2-beat breath at end of Bar 12!
+    /// - Phase 4 (Bars 13-16): Clean Bar 13 Beat 1 Drop Slam + Peak-Time 909/Rumble!
     fn update_drum_bridge_transition(
         &mut self,
         tr: &mut ActiveTransition,
@@ -1212,175 +1342,290 @@ impl AutoDjEngine {
             .max(if self.rules.smart_kick_engine {
                 self.rules.live_kick_drive
             } else {
-                0.60
+                0.58
             })
-            .max(0.76);
+            .clamp(0.55, 0.82);
         let bed_floor = if self.rules.smart_kick_engine {
-            self.rules.live_kick_drive * 0.88
+            self.rules.live_kick_drive * 0.90
         } else {
             0.0
         };
         let smart_on = self.rules.smart_kick_engine && self.rules.live_kick_drive > 0.15;
-        let master_bpm = self.master_bpm;
-        let bridge_rumble = (self.rules.techno_rumble_amount + 0.20).clamp(0.45, 0.85);
-        // Lock the hypnotic dark Berlin pulse pad directly to INCOMING track's key so zero clash occurs!
+        // Strictly lock outgoing delay to tr.start_bpm (ZERO Doppler/zipper modulation!)
+        let out_bpm = tr.start_bpm;
+        let in_bpm = tr.target_bpm;
+        let bridge_rumble = (self.rules.techno_rumble_amount + 0.10).clamp(0.32, 0.68);
+        // Strictly honor rules.md `harmonic_drone_glue` (no forced 0.32 override!)
         let target_pad_hz = tr.to_root_hz;
-        let bridge_pad_max = pad_max.max(0.32);
+        let bridge_pad_max = pad_max.clamp(0.0, 0.25);
+
+        // Inspect incoming track's groove characteristics (live 1970s band vs modern quantized track)
+        let (in_kick_dom, in_live_groove, in_slow_groove, in_pre_drop_bar) = self
+            .deck_ref(tr.to_deck)
+            .track()
+            .map(|tk| {
+                let pos = self.deck_ref(tr.to_deck).position_secs();
+                (
+                    tk.analysis.kick_dominance,
+                    tk.beat_grid.tempo_jitter_ms() > 22.0,
+                    tk.analysis.bpm < 105.0,
+                    self.rules.pre_drop_kick_cut && tk.analysis.is_pre_drop_tension_bar(pos),
+                )
+            })
+            .unwrap_or((0.5, false, false, false));
 
         if p < 0.25 {
-            // PHASE 1 (Bars 1-4): LUSH DUB ECHO OUT OF OUTGOING MELODY & VOCALS
+            // PHASE 1: CLEAN OUTGOING FADE + WARM BPM-LOCKED ECHO TAIL (NO VOCAL FILTER, NO NEW VERSE CUT!)
             tr.phase = TransitionPhase::TeaseInBackground;
             let t = p / 0.25;
+
+            let out_voc = if tr.out_vocals_muted_cleanly {
+                // Exited cleanly right after previous hook/chorus -> latch vocals OFF so NO brand-new
+                // verse can ever begin during Phase 1 and get sliced mid-sentence!
+                0.0
+            } else {
+                (0.96 * (1.0 - t * 1.35)).max(0.0)
+            };
+            // On clashing keys (<0.40), clear outgoing melody completely by p=0.23 for a crisp key palate-cleanser!
+            let out_other = if tr.key_compatibility < 0.40 {
+                (0.96 * (1.0 - t * 1.05)).max(0.0)
+            } else {
+                (0.96 * (1.0 - t * 0.62)).max(0.32)
+            };
 
             let out_deck = self.deck_mut(tr.from_deck);
             out_deck.set_fader(1.0);
             out_deck.set_bands(BandGains::unity());
             out_deck.set_stem_gains(StemGains {
-                drums: 0.55,
-                bass: (0.70 * (1.0 - t)).max(0.0),
-                vocals: (0.94 * (1.0 - t * 1.15)).max(0.0),
-                other: (0.95 * (1.0 - t * 0.90)).max(0.0),
+                drums: 0.65,
+                bass: (0.78 * (1.0 - t)).max(0.0),
+                vocals: out_voc,
+                other: out_other,
                 drums_kick_cut: true,
                 bass_sub_cut: true,
             });
             if !out_deck.has_stems() {
                 out_deck.set_bands(BandGains {
                     sub: (0.7 - 0.5 * t).max(0.0),
-                    low_mid: 0.75 - 0.35 * t,
-                    mid: 0.70 - 0.50 * t,
-                    high: 0.85,
+                    low_mid: 0.78 - 0.30 * t,
+                    mid: 0.78 - 0.40 * t,
+                    high: 0.88,
                 });
             }
-            out_deck.set_filter(0.24 * t);
-            // Rich dotted-8th ping-pong dub echo so Track 1's final vocal word floats INTO the bridge!
-            out_deck.set_delay(0.30 + 0.45 * t, 0.68, master_bpm);
+            // Gentle instrument-only HPF sweep (vocals bypass filter completely!)
+            out_deck.set_filter(0.18 * t);
+            // Warm, tasteful, start_bpm-locked dub echo (never metallic or Doppler-scraped!)
+            out_deck.set_delay(0.10 + 0.22 * t, 0.46, out_bpm);
 
             let in_deck = self.deck_mut(tr.to_deck);
             in_deck.set_fader(0.0);
             in_deck.set_stem_gains(StemGains::silent());
-            in_deck.set_filter(0.65);
+            in_deck.set_filter(0.28);
 
             self.drum_bed
                 .configure_groove(target_pad_hz, bridge_rumble, false);
-            self.drum_bed.set_perc_blend(0.68 + 0.22 * t);
-            self.drum_bed.set_ride_lift(0.35 + 0.25 * t);
-            self.drum_bed.set_level(bed_max * (0.90 + 0.10 * t));
+            self.drum_bed.set_perc_blend(0.54 + 0.14 * t);
+            self.drum_bed.set_ride_lift(0.24 + 0.16 * t);
+            self.drum_bed.set_level(bed_max * (0.94 + 0.06 * t));
             self.bridge_pad
-                .set_target_with_filter(target_pad_hz, bridge_pad_max * 0.25 * t, 0.15);
+                .set_target_with_filter(target_pad_hz, bridge_pad_max * 0.25 * t, 0.20);
         } else if p < 0.50 {
-            // PHASE 2 (Bars 5-8): HYPNOTIC BERLIN BRIDGE + TEMPO GLIDE + EARLY HOOK TEASE (BAR 7)!
-            // No stuck-CD outgoing drum loop here: Track 1 exits cleanly through dotted-8th dub echo
-            // while the Berlin 909 + saturated rumble + dark incoming-key tension pulse carries the floor!
+            // PHASE 2: TIGHT 2-BAR VOCAL-FREE BRIDGE (BPM GLIDE / KEY PALATE-CLEANSER) + SILKY SMOOTH INCOMING ENTRY!
             tr.phase = TransitionPhase::FlKickLoopBreak;
             let t = (p - 0.25) / 0.25;
             tr.fl_loop_engaged = true;
 
             let out_deck = self.deck_mut(tr.from_deck);
-            out_deck.set_fader((0.75 * (1.0 - t * 1.4)).max(0.0));
+            out_deck.set_fader((0.76 * (1.0 - t * 1.45)).max(0.0));
             out_deck.set_stem_gains(StemGains {
-                drums: (0.42 * (1.0 - t * 1.8)).max(0.0),
+                drums: (0.55 * (1.0 - t * 1.5)).max(0.0),
                 bass: 0.0,
                 vocals: 0.0,
-                other: 0.0,
+                other: if tr.key_compatibility < 0.40 {
+                    0.0
+                } else {
+                    (0.32 * (1.0 - t * 2.8)).max(0.0)
+                },
                 drums_kick_cut: true,
                 bass_sub_cut: true,
             });
-            out_deck.set_filter(0.38 + 0.45 * t);
-            // Let Track 1's dub vocal echo tail float dreamily across Bars 5-7 before dissolving!
-            out_deck.set_delay(0.28 * (1.0 - t), 0.66 - 0.24 * t, master_bpm);
+            out_deck.set_filter(0.22 + 0.28 * t);
+            out_deck.set_delay(0.12 * (1.0 - t), 0.42 * (1.0 - 0.4 * t), out_bpm);
 
-            // Incoming starts at Bar 7 (t >= 0.50, AFTER BPM glide finished!) with filtered hook + percussion!
-            let hook_tease = ((t - 0.50) / 0.50).clamp(0.0, 1.0);
-            let in_deck = self.deck_mut(tr.to_deck);
-            in_deck.set_fader(if t < 0.48 {
-                0.0
+            // Smooth cosine fade-in (~2 bars) once p >= tr.incoming_start_p so brass/guitar hooks
+            // NEVER pop in abruptly!
+            let in_active = p >= tr.incoming_start_p;
+            let in_fade = if in_active {
+                smoothstep(((p - tr.incoming_start_p) / 0.14).clamp(0.0, 1.0))
             } else {
-                0.55 + 0.38 * hook_tease
-            });
-            in_deck.set_bands(BandGains::unity());
-            in_deck.set_stem_gains(StemGains {
-                drums: 0.58 * hook_tease,
-                bass: 0.0,
-                vocals: 0.0,
-                other: 0.62 * hook_tease,
-                drums_kick_cut: true,
-                bass_sub_cut: true,
-            });
-            in_deck.set_filter(0.50 - 0.24 * hook_tease);
+                0.0
+            };
+            let in_deck = self.deck_mut(tr.to_deck);
+            if !in_active {
+                in_deck.set_fader(0.0);
+                in_deck.set_stem_gains(StemGains::silent());
+                in_deck.set_filter(0.28);
+            } else {
+                in_deck.set_fader(0.15 + 0.85 * in_fade);
+                in_deck.set_bands(BandGains::unity());
+                let target_drums = if in_live_groove { 0.85 } else { 0.64 };
+                in_deck.set_stem_gains(StemGains {
+                    drums: target_drums * (0.30 + 0.70 * in_fade),
+                    bass: 0.45 * in_fade,
+                    vocals: 0.96 * in_fade,
+                    other: 0.28 + 0.72 * in_fade,
+                    drums_kick_cut: true,
+                    bass_sub_cut: true,
+                });
+                // Gentle instrument-only HPF glides completely open (vocals bypass filter!)
+                in_deck.set_filter(0.28 * (1.0 - in_fade));
+            }
 
-            // Dark Berlin hypnotic synth pulse opens its filter across the bridge, gluing both worlds!
+            // Energetic 2-bar bridge percussion + subtle warm sine pad prevent ANY loudness sag!
+            let pad_env = if in_active {
+                (1.15 - 0.65 * in_fade).max(0.0)
+            } else {
+                0.85 + 0.45 * t
+            };
             self.bridge_pad.set_target_with_filter(
                 target_pad_hz,
-                bridge_pad_max * (0.40 + 0.60 * t),
-                0.20 + 0.55 * t,
+                (bridge_pad_max * pad_env).min(0.22),
+                0.28 + 0.32 * t,
             );
-            self.drum_bed
-                .configure_groove(target_pad_hz, bridge_rumble, false);
-            self.drum_bed.set_perc_blend(0.92);
-            self.drum_bed.set_ride_lift(0.65);
-            self.drum_bed.set_level(bed_max);
+            let bridge_bed = if !in_active {
+                (bed_max * 1.10).clamp(0.68, 0.86)
+            } else if in_live_groove {
+                bed_max * (1.0 - 0.30 * in_fade)
+            } else {
+                bed_max
+            };
+            self.drum_bed.configure_groove(
+                target_pad_hz,
+                if !in_active {
+                    (bridge_rumble + 0.08).clamp(0.42, 0.74)
+                } else {
+                    bridge_rumble
+                },
+                false,
+            );
+            self.drum_bed.set_perc_blend(if !in_active {
+                0.76
+            } else if in_live_groove {
+                0.35 * (1.0 - in_fade)
+            } else {
+                0.56
+            });
+            self.drum_bed.set_ride_lift(if in_live_groove && in_active {
+                0.0
+            } else {
+                0.42
+            });
+            self.drum_bed.set_level(bridge_bed);
         } else if p < 0.75 {
-            // PHASE 3 (Bars 9-12): COMPLETE INCOMING VOCAL PICKUP & HOOK · DARK SWEEP · BAR 12 BREATHLESS CUT!
+            // PHASE 3: FULL OPEN UNFILTERED INCOMING PRE-DROP BUILD -> CLEAN BREATH BEFORE DROP SLAM!
             tr.phase = TransitionPhase::BuildAndBassSwap;
             let t = (p - 0.50) / 0.25;
-            // Final 2.5 beats of Bar 12: breathless club suspension right before the Drop!
-            let bar12_breath = t >= 0.82;
-            let riser_prog = ((t - 0.30) / 0.55).clamp(0.0, 1.0);
-            // Keep build snare tasteful so it lifts tension without burying Arijit's vocal pickup!
-            let build_roll = if t >= 0.52 && !bar12_breath {
-                ((t - 0.52) / 0.30).clamp(0.0, 0.80)
+            // On live-band tracks / pre-drop guitar-stab breaks (e.g. Dum Maro Dum bar 15), pull
+            // the 909 kick for the FULL final bar (t >= 0.75) so iconic guitar stabs breathe raw!
+            // Otherwise crisp 2-beat breath at t >= 0.875.
+            let bar12_breath = if in_live_groove || in_pre_drop_bar {
+                t >= 0.75
+            } else {
+                t >= 0.875
+            };
+            let in_fade = smoothstep(((p - tr.incoming_start_p) / 0.14).clamp(0.0, 1.0));
+            let riser_prog = if in_live_groove {
+                0.0
+            } else {
+                ((t - 0.38) / 0.48).clamp(0.0, 0.80)
+            };
+            let build_roll = if !in_live_groove && t >= 0.62 && !bar12_breath {
+                ((t - 0.62) / 0.25).clamp(0.0, 0.55)
             } else {
                 0.0
             };
 
             let out_deck = self.deck_mut(tr.from_deck);
-            out_deck.set_fader((0.12 * (1.0 - t * 4.0)).max(0.0));
+            out_deck.set_fader(0.0);
             out_deck.set_stem_gains(StemGains::silent());
-            out_deck.set_delay(0.0, 0.35 * (1.0 - t), master_bpm);
+            out_deck.set_delay(0.0, 0.20 * (1.0 - t), out_bpm);
 
-            // Unmute Incoming `vocals` cleanly RIGHT AT BAR 9 BEAT 1 so the ENTIRE pre-drop lyric phrase
-            // ("Chhod ke saare sharm aur laaj, main aise zor se naachi aaj...") plays unbroken into the Drop!
             let in_deck = self.deck_mut(tr.to_deck);
-            in_deck.set_fader(0.92 + 0.08 * t);
+            in_deck.set_fader(0.15 + 0.85 * in_fade);
             in_deck.set_bands(BandGains::unity());
-            in_deck.set_stem_gains(StemGains {
-                drums: if bar12_breath { 0.20 } else { 0.48 },
-                bass: 0.0,
-                vocals: (0.86 + 0.10 * t).min(0.96),
-                other: 0.62 + 0.40 * t,
-                drums_kick_cut: true,
-                bass_sub_cut: true,
-            });
-            in_deck.set_filter(if bar12_breath {
-                0.18
+            let drums_g = if in_live_groove {
+                if bar12_breath {
+                    0.90
+                } else {
+                    0.88
+                }
+            } else if bar12_breath {
+                0.48
             } else {
-                (0.28 * (1.0 - t)).max(0.0)
+                0.66
+            };
+            in_deck.set_stem_gains(StemGains {
+                drums: drums_g,
+                bass: if bar12_breath {
+                    if in_live_groove {
+                        0.72
+                    } else {
+                        0.35
+                    }
+                } else {
+                    0.56 + 0.18 * t
+                },
+                vocals: 0.96,
+                other: 1.00,
+                drums_kick_cut: !bar12_breath,
+                bass_sub_cut: !bar12_breath,
             });
+            // Keep filter 100% OPEN across Phase 3 (ZERO nasal filter snap-back!)
+            in_deck.set_filter(0.20 * (1.0 - in_fade));
 
             self.bridge_pad.set_target_with_filter(
                 target_pad_hz,
                 if bar12_breath {
-                    bridge_pad_max * 0.35
+                    0.0
                 } else {
-                    bridge_pad_max * (0.95 - 0.35 * t)
+                    bridge_pad_max * 0.35 * (1.0 - t)
                 },
-                0.75 + 0.25 * t,
+                0.42,
             );
             self.live_pre_drop_cut = bar12_breath;
             self.drum_bed
-                .set_perc_blend(if bar12_breath { 0.10 } else { 0.75 });
+                .set_perc_blend(if bar12_breath || in_live_groove {
+                    0.0
+                } else {
+                    0.50
+                });
             self.drum_bed
-                .set_ride_lift(if bar12_breath { 0.0 } else { 0.65 });
-            self.drum_bed
-                .configure_groove(target_pad_hz, bridge_rumble, bar12_breath);
+                .set_ride_lift(if bar12_breath || in_live_groove {
+                    0.0
+                } else {
+                    0.40
+                });
+            self.drum_bed.configure_groove(
+                target_pad_hz,
+                if in_live_groove {
+                    bridge_rumble * 0.65
+                } else {
+                    bridge_rumble
+                },
+                bar12_breath,
+            );
             self.drum_bed.set_transition_fx(
                 if bar12_breath { 0.0 } else { riser_prog },
                 build_roll,
                 false,
             );
-            self.drum_bed.set_level(bed_max);
+            self.drum_bed.set_level(if in_live_groove {
+                bed_max * 0.68
+            } else {
+                bed_max
+            });
         } else {
-            // PHASE 4 (Bars 13-16): CHEST-CAVING DROP SLAM! (Sub-Boom + Crash + Peak-Time 909/Rumble/Ride!)
+            // PHASE 4: CLEAN PRO DROP SLAM + LOCKED GROOVE!
             tr.phase = TransitionPhase::GhostRideOut;
             let t = (p - 0.75) / 0.25;
 
@@ -1392,56 +1637,79 @@ impl AutoDjEngine {
                 self.current_track_started_beat = self.total_beats;
             }
 
-            let in_kick_dom = self
-                .deck_ref(tr.to_deck)
-                .track()
-                .map(|tk| tk.analysis.kick_dominance)
-                .unwrap_or(0.5);
-
             let in_deck = self.deck_mut(tr.to_deck);
             in_deck.set_fader(1.0);
             in_deck.set_bands(BandGains::unity());
             in_deck.set_stem_gains(StemGains {
                 drums: if smart_on {
-                    if in_kick_dom >= 0.50 {
-                        0.48
+                    if in_live_groove {
+                        0.92
+                    } else if in_slow_groove {
+                        0.80
+                    } else if in_kick_dom >= 0.50 {
+                        0.66
                     } else {
-                        0.56
+                        0.72
                     }
                 } else {
                     1.0
                 },
-                bass: if smart_on { 0.88 } else { 1.0 },
-                vocals: 0.94,
-                other: 1.02,
+                bass: if smart_on { 0.90 } else { 1.0 },
+                vocals: 0.96,
+                other: 1.00,
                 drums_kick_cut: smart_on,
                 bass_sub_cut: smart_on,
             });
             in_deck.set_filter(0.0);
-            in_deck.set_delay(0.0, 0.30, master_bpm);
+            in_deck.set_delay(0.0, 0.25, in_bpm);
 
             let out_deck = self.deck_mut(tr.from_deck);
             out_deck.set_fader(0.0);
             out_deck.set_stem_gains(StemGains::silent());
-            out_deck.set_delay(0.0, 0.25 * (1.0 - t), master_bpm);
+            out_deck.set_delay(0.0, 0.20 * (1.0 - t), out_bpm);
 
-            self.bridge_pad.set_target_with_filter(
-                target_pad_hz,
-                bridge_pad_max * 0.45 * (1.0 - t),
-                0.55 * (1.0 - t),
-            );
+            self.bridge_pad
+                .set_target_with_filter(target_pad_hz, 0.0, 0.25);
             self.live_pre_drop_cut = false;
+            self.drum_bed.set_perc_blend(if in_live_groove {
+                0.0
+            } else if in_slow_groove {
+                0.24
+            } else if in_kick_dom >= 0.50 {
+                0.44
+            } else {
+                0.56
+            });
             self.drum_bed
-                .set_perc_blend(if in_kick_dom >= 0.50 { 0.58 } else { 0.74 });
-            self.drum_bed.set_ride_lift(0.68);
+                .set_ride_lift(if in_live_groove || in_slow_groove {
+                    0.0
+                } else {
+                    0.42
+                });
             self.drum_bed.configure_groove(
                 target_pad_hz,
-                (self.rules.techno_rumble_amount + 0.14 * (1.0 - t)).clamp(0.0, 0.85),
+                (self.rules.techno_rumble_amount * if in_live_groove { 0.62 } else { 1.0 }
+                    + if in_live_groove {
+                        0.0
+                    } else {
+                        0.05 * (1.0 - t)
+                    })
+                .clamp(0.0, 0.78),
                 false,
             );
             self.drum_bed.set_transition_fx(0.0, 0.0, fire_impact);
-            self.drum_bed
-                .set_level(bed_floor + (bed_max - bed_floor) * (1.0 - t));
+            let target_bed = if in_live_groove {
+                bed_floor * 0.68
+            } else if in_slow_groove {
+                bed_floor * 0.80
+            } else {
+                bed_floor
+            };
+            self.drum_bed.set_level(if in_live_groove {
+                target_bed
+            } else {
+                target_bed + (bed_max - target_bed) * (1.0 - t)
+            });
         }
     }
 
@@ -1476,6 +1744,11 @@ impl AutoDjEngine {
             tr.phase = TransitionPhase::TeaseInBackground;
             let t = p / 0.25;
 
+            let out_voc = if tr.out_vocals_muted_cleanly {
+                0.0
+            } else {
+                (1.0 - t * 1.25).max(0.0)
+            };
             let out_deck = self.deck_mut(tr.from_deck);
             out_deck.set_fader(1.0);
             out_deck.set_bands(BandGains::unity());
@@ -1483,7 +1756,7 @@ impl AutoDjEngine {
             out_deck.set_stem_gains(StemGains {
                 drums: 0.52,
                 bass: if smart_on { 0.72 } else { 0.90 },
-                vocals: (1.0 - t * 1.15).max(0.0),
+                vocals: out_voc,
                 other: 1.0 - 0.22 * t,
                 drums_kick_cut: smart_on,
                 bass_sub_cut: smart_on,
@@ -1560,7 +1833,7 @@ impl AutoDjEngine {
                     high: 0.80 - 0.20 * t,
                 });
             }
-            out_deck.set_delay(0.14 + 0.20 * t, 0.48, master_bpm);
+            out_deck.set_delay(0.14 + 0.20 * t, 0.48, tr.start_bpm);
 
             let in_deck = self.deck_mut(tr.to_deck);
             in_deck.set_fader(0.80 + 0.20 * t);
@@ -1586,13 +1859,13 @@ impl AutoDjEngine {
             self.drum_bed.set_level(bed_max * (0.80 + 0.20 * t));
             self.bridge_pad.set_target(pad_hz, pad_max * 0.85);
         } else if p < 0.75 {
-            // PHASE 3 (Bars 9-12): TENSION BUILD · RISER · SNARE ROLL · BAR 12 BREATHLESS CUT!
+            // PHASE 3 (Bars 9-12): TENSION BUILD · RISER · SNARE ROLL · CRISP 2-BEAT BREATH!
             tr.phase = TransitionPhase::BuildAndBassSwap;
             let t = (p - 0.50) / 0.25;
-            let bar12_breath = t >= 0.80;
-            let riser_prog = ((t - 0.25) / 0.60).clamp(0.0, 1.0);
-            let build_roll = if t >= 0.48 && !bar12_breath {
-                ((t - 0.48) / 0.32).clamp(0.0, 1.0)
+            let bar12_breath = t >= 0.875;
+            let riser_prog = ((t - 0.30) / 0.55).clamp(0.0, 1.0);
+            let build_roll = if t >= 0.54 && !bar12_breath {
+                ((t - 0.54) / 0.32).clamp(0.0, 0.65)
             } else {
                 0.0
             };
@@ -1619,16 +1892,16 @@ impl AutoDjEngine {
                     high: 0.50,
                 });
             }
-            out_deck.set_filter(if bar12_breath { 0.68 } else { 0.20 + 0.38 * t });
-            out_deck.set_delay(0.35 + 0.25 * t, 0.58, master_bpm);
+            out_deck.set_filter(if bar12_breath { 0.55 } else { 0.20 + 0.32 * t });
+            out_deck.set_delay(0.22 + 0.16 * t, 0.46, tr.start_bpm);
 
             let in_deck = self.deck_mut(tr.to_deck);
             in_deck.set_fader(1.0);
             in_deck.set_stem_gains(StemGains {
-                drums: if bar12_breath { 0.22 } else { 0.48 },
-                bass: 0.0,
-                vocals: (0.86 + 0.10 * t).min(0.96),
-                other: 1.02,
+                drums: if bar12_breath { 0.40 } else { 0.60 },
+                bass: if bar12_breath { 0.25 } else { 0.45 + 0.20 * t },
+                vocals: (0.88 + 0.08 * t).min(0.96),
+                other: 1.00,
                 drums_kick_cut: true,
                 bass_sub_cut: true,
             });
@@ -1714,7 +1987,7 @@ impl AutoDjEngine {
                 });
             }
             out_deck.set_filter(0.50 + 0.42 * t);
-            out_deck.set_delay(0.45 * (1.0 - t), 0.58 * (1.0 - t * 0.5), master_bpm);
+            out_deck.set_delay(0.28 * (1.0 - t), 0.46 * (1.0 - t * 0.5), tr.start_bpm);
             out_deck.set_fader((1.0 - t).powf(1.5));
 
             self.live_pre_drop_cut = false;
@@ -1769,8 +2042,8 @@ impl AutoDjEngine {
                     high: 0.90,
                 });
             }
-            out_deck.set_filter(0.10 + 0.22 * t);
-            out_deck.set_delay(0.35 + 0.45 * t, 0.68, master_bpm);
+            out_deck.set_filter(0.10 + 0.18 * t);
+            out_deck.set_delay(0.26 + 0.34 * t, 0.54, tr.start_bpm);
 
             let in_deck = self.deck_mut(tr.to_deck);
             in_deck.set_fader(0.25 + 0.35 * t);
@@ -1809,8 +2082,8 @@ impl AutoDjEngine {
                 drums_kick_cut: true,
                 bass_sub_cut: true,
             });
-            out_deck.set_filter(0.35 + 0.25 * t);
-            out_deck.set_delay(0.75 * (1.0 - t), 0.72, master_bpm);
+            out_deck.set_filter(0.28 + 0.20 * t);
+            out_deck.set_delay(0.55 * (1.0 - t), 0.56, tr.start_bpm);
 
             let in_deck = self.deck_mut(tr.to_deck);
             in_deck.set_fader(0.60 + 0.40 * t);
@@ -1873,7 +2146,7 @@ impl AutoDjEngine {
 
             let out_deck = self.deck_mut(tr.from_deck);
             out_deck.set_fader(0.0);
-            out_deck.set_delay(0.0, 0.48 * (1.0 - t), master_bpm);
+            out_deck.set_delay(0.0, 0.38 * (1.0 - t), tr.start_bpm);
 
             self.live_pre_drop_cut = false;
             self.drum_bed
@@ -1893,17 +2166,33 @@ impl AutoDjEngine {
     }
 }
 
-fn clamp_bpm_to_window(bpm: f32, window: (f32, f32)) -> f32 {
-    let mut b = bpm.clamp(60.0, 200.0);
-    while b < window.0 * 0.72 {
+/// Maps a track's true studio BPM cleanly into the club window WITHOUT chipmunking vocals!
+///
+/// - Tracks inside `[window.0, window.1]` play at **1.000x exact native tempo**.
+/// - Tracks within `max_shift_pct` (default `<= 2.0%`) of the window edge nudge gently into the edge.
+/// - Tracks FAR outside the window (e.g. 90 BPM *Chaiyya Chaiyya* vs 116 BPM floor) stay at
+///   **1.000x exact native tempo** instead of pointlessly chipmunking by +2..4.5% — the vocal-free
+///   Drum Bridge handles the tempo change cleanly!
+fn clamp_bpm_to_window(bpm: f32, window: (f32, f32), max_shift_pct: f32) -> f32 {
+    let mut b = bpm.clamp(55.0, 200.0);
+    // Only double/halve genuinely extreme half-time (< 72 BPM) or double-time (> 175 BPM) tracks
+    if b < 72.0 && (b * 2.0) <= window.1 * 1.05 {
         b *= 2.0;
-    }
-    while b > window.1 * 1.45 {
+    } else if b > 175.0 && (b * 0.5) >= window.0 * 0.80 {
         b *= 0.5;
     }
-    let target = b.clamp(window.0, window.1);
-    // Strict +-4.5% natural pitch/groove preservation window (prevents rushed pop vocals!)
-    target.clamp(b * 0.955, b * 1.045)
+    if b >= window.0 && b <= window.1 {
+        return b;
+    }
+    let frac = (max_shift_pct / 100.0).clamp(0.0, 0.03);
+    if b < window.0 && (window.0 - b) / b <= frac * 1.5 {
+        window.0.min(b * (1.0 + frac))
+    } else if b > window.1 && (b - window.1) / b <= frac * 1.5 {
+        window.1.max(b * (1.0 - frac))
+    } else {
+        // Far outside club window -> keep 1.000x native vocal pitch!
+        b
+    }
 }
 
 fn smoothstep(t: f32) -> f32 {
@@ -1933,6 +2222,7 @@ fn snapshot_deck(deck: &AudioDeck, rules: &DjRules) -> DeckSnapshot {
                 playing: deck.is_playing(),
                 looping: deck.is_looping(),
                 has_stems: t.has_stems(),
+                playback_rate: deck.current_rate(),
                 stem_gains: deck.stem_gains(),
                 stem_mutes: deck.stem_mutes(),
                 sections: t.sections.clone(),
@@ -1959,6 +2249,7 @@ fn snapshot_deck(deck: &AudioDeck, rules: &DjRules) -> DeckSnapshot {
             playing: false,
             looping: false,
             has_stems: false,
+            playback_rate: 1.0,
             stem_gains: StemGains::silent(),
             stem_mutes: [false; 4],
             sections: Vec::new(),
@@ -2164,6 +2455,110 @@ mod tests {
             "should carve sub pocket on original track, got {}",
             snap.sub_carve_pct
         );
-        assert!(snap.sidechain_pct > 0.15);
+        assert!(snap.sidechain_pct > 0.10);
+    }
+
+    #[test]
+    fn constant_playback_rate_ignores_wild_beatgrid_jitter() {
+        use crate::stems::{BeatGrid, StemBuffers};
+        use crate::AudioBuffer;
+
+        // Build a 4-stem track with a pure 440 Hz vocal tone AND wildly +-14% jittered beat_times!
+        let sr = ENGINE_SAMPLE_RATE;
+        let len = (sr * 6) as usize;
+        let mut vocal_frames = Vec::with_capacity(len);
+        for i in 0..len {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin() * 0.25;
+            vocal_frames.push([s, s]);
+        }
+        let silent = Arc::new(AudioBuffer::new(sr, vec![[0.0, 0.0]; len]));
+        let vocals = Arc::new(AudioBuffer::new(sr, vocal_frames));
+
+        let mut analysis = analyze_buffer(&vocals);
+        analysis.bpm = 126.0;
+        analysis.auto_gain = 1.0;
+        let meta = analysis.into_metadata("jitter", "Jitter Test", "Test", "mem://j", 6.0);
+
+        // Intentionally alternate short (0.41s = 146 BPM) and long (0.54s = 111 BPM) beat intervals!
+        let mut beat_times = Vec::new();
+        let mut t = 0.0_f64;
+        for i in 0..16 {
+            beat_times.push(t);
+            t += if i % 2 == 0 { 0.41 } else { 0.54 };
+        }
+        let loaded = LoadedTrack {
+            metadata: meta,
+            analysis,
+            buffer: Arc::clone(&vocals),
+            stems: Some(StemBuffers {
+                drums: Arc::clone(&silent),
+                bass: Arc::clone(&silent),
+                vocals,
+                other: Arc::clone(&silent),
+            }),
+            beat_grid: BeatGrid {
+                beat_times,
+                fallback_bpm: 126.0,
+                first_beat_secs: 0.0,
+            },
+            sections: Vec::new(),
+            stem_waveforms: None,
+        };
+
+        let mut deck = AudioDeck::new(DeckId::A);
+        deck.load(loaded, 0.0);
+        deck.snap_fader(1.0);
+        deck.play();
+
+        let params = DeckPlaybackParams {
+            deck_bpm: 126.0,
+            sidechain_depth: 0.35,
+            drum_phase: 0.05,
+            max_vocal_pitch_shift_pct: 2.0,
+            vocal_sidechain_amount: 0.0,
+            vocal_filter_bypass: true,
+            vocal_glide_lock: true,
+            vocal_air_hz: 13_500.0,
+        };
+
+        // Sweep resonant HPF hard while running across multiple jittered beats -> rate must stay 1.000!
+        deck.set_filter(0.85);
+        let mut min_rate = f64::INFINITY;
+        let mut max_rate = f64::NEG_INFINITY;
+        let mut vocal_energy = 0.0_f32;
+        for step in 0..88_200 {
+            let phase = (step % 21_000) as f64 / 21_000.0;
+            let frame = deck.next_frame_with_params(DeckPlaybackParams {
+                drum_phase: phase,
+                ..params
+            });
+            let r = deck.current_rate();
+            min_rate = min_rate.min(r);
+            max_rate = max_rate.max(r);
+            if step > 4_410 {
+                vocal_energy += frame[0] * frame[0];
+            }
+        }
+        assert!(
+            (max_rate - min_rate).abs() < 1e-6 && (min_rate - 1.0).abs() < 1e-6,
+            "playback rate MUST remain rock-steady 1.000 (got min={min_rate}, max={max_rate})"
+        );
+        let rms = (vocal_energy / (88_200 - 4_410) as f32).sqrt();
+        assert!(
+            rms > 0.14,
+            "440 Hz vocal must bypass highpass DJ filter completely! got rms={rms}"
+        );
+    }
+
+    #[test]
+    fn clamp_bpm_never_chipmunks_distant_or_in_window_tracks() {
+        // Inside 116..136 window -> exact 1.000x
+        assert!((clamp_bpm_to_window(118.0, (116.0, 136.0), 2.0) - 118.0).abs() < 1e-4);
+        assert!((clamp_bpm_to_window(126.43, (116.0, 136.0), 2.0) - 126.43).abs() < 1e-4);
+        // Far outside window (90 BPM Chaiyya Chaiyya) -> exact native 90.0 BPM (ZERO chipmunking!)
+        assert!((clamp_bpm_to_window(90.01, (116.0, 136.0), 2.0) - 90.01).abs() < 1e-4);
+        // Just below window (114.5 BPM) -> gently nudged <= +2.0%
+        let nudged = clamp_bpm_to_window(114.5, (116.0, 136.0), 2.0);
+        assert!((115.9..=114.5 * 1.0201).contains(&nudged));
     }
 }

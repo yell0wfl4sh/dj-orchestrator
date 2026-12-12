@@ -73,6 +73,22 @@ impl HarmonicEnergySelector {
         }
     }
 
+    pub fn tempo_focused() -> Self {
+        Self {
+            harmonic_weight: 0.30,
+            bpm_weight: 0.55,
+            energy_weight: 0.15,
+        }
+    }
+
+    pub fn from_weights(harmonic_weight: f32, bpm_weight: f32, energy_weight: f32) -> Self {
+        Self {
+            harmonic_weight: harmonic_weight.max(0.0),
+            bpm_weight: bpm_weight.max(0.0),
+            energy_weight: energy_weight.max(0.0),
+        }
+    }
+
     pub fn score(
         &self,
         current: &TrackMetadata,

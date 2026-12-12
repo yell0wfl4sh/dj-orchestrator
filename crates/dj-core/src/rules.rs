@@ -25,19 +25,30 @@ impl SourceMode {
 /// Designed to be human-editable in Markdown and hot-reloaded while the orchestrator runs live.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DjRules {
+    /// Maximum natural varispeed pitch shift allowed on vocal tracks (percent, `0.0..=3.0`).
+    pub max_vocal_pitch_shift_pct: f32,
+    /// Sidechain ducking applied to the isolated vocal stem (`0.0..=0.05`, default `0.0`).
+    pub vocal_sidechain_amount: f32,
+    /// Bypass resonant DJ filter sweeps on the isolated vocal stem so voices stay pure & uncolored.
+    pub vocal_filter_bypass: bool,
+    /// Lock each deck's playback speed & dub-echo tempo while its vocals are audible.
+    pub vocal_glide_lock: bool,
+    /// Natural studio vocal top-end air lowpass cutoff in Hz (`11_000..=16_000`).
+    pub vocal_air_hz: f32,
+
     /// Whether to download clean original songs (remixed live!) vs pre-remixed club tracks.
     pub source_mode: SourceMode,
     /// Enable full-time intelligent 909 kick, Berlin sub-rumble, offbeat hats & sidechain ducking.
     pub smart_kick_engine: bool,
     /// Overall live techno kick/groove drive over original songs (`0.0..=1.0`).
     pub live_kick_drive: f32,
-    /// Tuned rolling Berlin techno sub-rumble intensity underneath the 909 kick (`0.0..=0.8`).
+    /// Tuned rolling Berlin techno sub-rumble intensity underneath the 909 kick (`0.0..=0.85`).
     pub techno_rumble_amount: f32,
-    /// FL-Studio style rhythmic sidechain pump ducking the song gently around each kick (`0.0..=0.65`).
+    /// Rhythmic sidechain ducking on bass & gentle melody around each kick (`0.0..=0.65`).
     pub sidechain_ducking: f32,
-    /// Auto-carve amount on the original song's `<140Hz` sub when our 909 kick is active (`0.0..=0.9`).
+    /// Auto-carve amount on the original song's `<140Hz` sub when our 909 kick is active (`0.0..=0.92`).
     pub auto_sub_carve: f32,
-    /// Pull kicks 1 bar before a track's Drop for tension so the Drop lands with maximum club weight.
+    /// Pull kicks before a track's Drop for tension so the Drop lands with maximum club weight.
     pub pre_drop_kick_cut: bool,
 
     /// Normal maximum cruise duration (seconds) before beginning the next overlapping transition.
@@ -71,11 +82,16 @@ pub struct DjRules {
     pub fl_loop_beats: f64,
     /// 909 techno percussion bed intensity during FL breaks (`0.0..=1.0`).
     pub techno_bed_intensity: f32,
-    /// Subtle key-locked hypnotic pad bridging seams (`0.0..=0.6`).
+    /// Subtle key-locked hypnotic pad bridging seams (`0.0..=0.35`).
     pub harmonic_drone_glue: f32,
     /// Floor and ceiling for the club BPM window.
     pub min_bpm: f32,
     pub max_bpm: f32,
+
+    /// Order sets along smooth ascending/clustered BPM arcs instead of random zig-zags.
+    pub tempo_cluster_ordering: bool,
+    /// Preferred maximum BPM jump between consecutive songs before applying a strong penalty.
+    pub max_bpm_jump_preferred: f32,
 
     /// Selection weights for invisible seamless flow.
     pub weight_harmonic: f32,
@@ -96,35 +112,42 @@ pub struct DjRules {
 impl Default for DjRules {
     fn default() -> Self {
         Self {
+            max_vocal_pitch_shift_pct: 2.0,
+            vocal_sidechain_amount: 0.0,
+            vocal_filter_bypass: true,
+            vocal_glide_lock: true,
+            vocal_air_hz: 13_500.0,
             source_mode: SourceMode::Originals,
             smart_kick_engine: true,
-            live_kick_drive: 0.72,
-            techno_rumble_amount: 0.42,
-            sidechain_ducking: 0.36,
+            live_kick_drive: 0.62,
+            techno_rumble_amount: 0.34,
+            sidechain_ducking: 0.24,
             auto_sub_carve: 0.68,
             pre_drop_kick_cut: true,
-            max_play_secs: 78.0,
-            lyrics_heavy_max_secs: 46.0,
-            vocal_density_threshold: 0.44,
+            max_play_secs: 68.0,
+            lyrics_heavy_max_secs: 44.0,
+            vocal_density_threshold: 0.46,
             let_chorus_complete: true,
             chorus_hold_max_secs: 36.0,
             avoid_switching_on_words: true,
-            vocal_hold_max_secs: 18.0,
+            vocal_hold_max_secs: 20.0,
             loop_clean_instrumental_tune: true,
             skip_slow_intros: true,
             align_incoming_drop_to_bass_swap: true,
-            pre_drop_tease_bars: 12,
+            pre_drop_tease_bars: 8,
             transition_bars: 16,
             fl_loop_beats: 8.0,
-            techno_bed_intensity: 0.65,
-            harmonic_drone_glue: 0.22,
-            min_bpm: 122.0,
-            max_bpm: 142.0,
-            weight_harmonic: 0.35,
-            weight_chroma_continuity: 0.30,
-            weight_bpm: 0.25,
+            techno_bed_intensity: 0.62,
+            harmonic_drone_glue: 0.10,
+            min_bpm: 116.0,
+            max_bpm: 136.0,
+            tempo_cluster_ordering: true,
+            max_bpm_jump_preferred: 10.0,
+            weight_harmonic: 0.25,
+            weight_chroma_continuity: 0.20,
+            weight_bpm: 0.45,
             weight_energy: 0.10,
-            wordplay_surprise_chance: 0.24,
+            wordplay_surprise_chance: 0.18,
             min_tracks_between_surprises: 3,
             wordplay_pivot_bars: 8,
             wordplay_pivot_words: vec![
@@ -193,6 +216,31 @@ impl DjRules {
             }
 
             match key.as_str() {
+                "max_vocal_pitch_shift_pct" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        rules.max_vocal_pitch_shift_pct = v.clamp(0.0, 3.0);
+                    }
+                }
+                "vocal_sidechain_amount" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        rules.vocal_sidechain_amount = v.clamp(0.0, 0.05);
+                    }
+                }
+                "vocal_filter_bypass" => {
+                    if let Some(b) = parse_bool(val) {
+                        rules.vocal_filter_bypass = b;
+                    }
+                }
+                "vocal_glide_lock" => {
+                    if let Some(b) = parse_bool(val) {
+                        rules.vocal_glide_lock = b;
+                    }
+                }
+                "vocal_air_hz" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        rules.vocal_air_hz = v.clamp(11_000.0, 16_000.0);
+                    }
+                }
                 "source_mode" => match val.to_ascii_lowercase().as_str() {
                     "originals" | "original" | "raw" => rules.source_mode = SourceMode::Originals,
                     "remixes" | "remix" | "club" => rules.source_mode = SourceMode::Remixes,
@@ -301,7 +349,17 @@ impl DjRules {
                 }
                 "harmonic_drone_glue" => {
                     if let Ok(v) = val.parse::<f32>() {
-                        rules.harmonic_drone_glue = v.clamp(0.0, 0.65);
+                        rules.harmonic_drone_glue = v.clamp(0.0, 0.35);
+                    }
+                }
+                "tempo_cluster_ordering" => {
+                    if let Some(b) = parse_bool(val) {
+                        rules.tempo_cluster_ordering = b;
+                    }
+                }
+                "max_bpm_jump_preferred" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        rules.max_bpm_jump_preferred = v.clamp(2.0, 40.0);
                     }
                 }
                 "min_bpm" => {
@@ -465,5 +523,28 @@ wordplay_pivot_words: raat, ishq, nasha
         let rules = DjRules::default();
         let hook = rules.shared_wordplay_hook("Aaj Ki Raat Club Remix", "Raat Baaki Techno Flip");
         assert_eq!(hook.as_deref(), Some("raat"));
+    }
+
+    #[test]
+    fn enforces_vocal_purity_safety_clamps() {
+        let md = r#"
+```rules
+max_vocal_pitch_shift_pct: 9.5
+vocal_sidechain_amount: 0.45
+vocal_filter_bypass: true
+vocal_glide_lock: true
+vocal_air_hz: 14000
+tempo_cluster_ordering: true
+max_bpm_jump_preferred: 8.5
+```
+"#;
+        let rules = DjRules::from_markdown(md);
+        assert!((rules.max_vocal_pitch_shift_pct - 3.0).abs() < 1e-6);
+        assert!((rules.vocal_sidechain_amount - 0.05).abs() < 1e-6);
+        assert!(rules.vocal_filter_bypass);
+        assert!(rules.vocal_glide_lock);
+        assert!((rules.vocal_air_hz - 14_000.0).abs() < 1e-3);
+        assert!(rules.tempo_cluster_ordering);
+        assert!((rules.max_bpm_jump_preferred - 8.5).abs() < 1e-6);
     }
 }

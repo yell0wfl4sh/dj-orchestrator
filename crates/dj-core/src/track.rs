@@ -137,6 +137,9 @@ impl TrackMetadata {
     }
 
     /// Computes BPM compatibility in `0.0..=1.0`, accounting for half/double-time matches.
+    ///
+    /// Uses a smooth piecewise + exponential tail so wide tempo cliffs (e.g. 27 BPM) always score
+    /// substantially worse than moderate jumps (e.g. 7 BPM), rather than flatlining at 0.0 early.
     pub fn bpm_compatibility(&self, target_bpm: f32) -> f32 {
         if self.bpm <= 0.0 || target_bpm <= 0.0 {
             return 0.0;
@@ -148,8 +151,16 @@ impl TrackMetadata {
             .map(|candidate| ((candidate - target_bpm).abs() / target_bpm).min(1.0))
             .fold(1.0_f32, f32::min);
 
-        // Within ~8% tempo range is comfortably beatmatchable without extreme pitch artifacts.
-        let score = 1.0 - (min_pct_diff / 0.12);
+        let score = if min_pct_diff <= 0.04 {
+            // 0..4%: vocal-safe natural beatmatch zone (1.00 .. 0.85)
+            1.0 - (min_pct_diff / 0.04) * 0.15
+        } else if min_pct_diff <= 0.10 {
+            // 4..10%: clean drum-bridge climb zone (0.85 .. 0.40)
+            0.85 - ((min_pct_diff - 0.04) / 0.06) * 0.45
+        } else {
+            // >10%: steep exponential decay so 25-35% cliffs never tie with 10% climbs
+            0.40 * (-((min_pct_diff - 0.10) / 0.10)).exp()
+        };
         score.clamp(0.0, 1.0)
     }
 }

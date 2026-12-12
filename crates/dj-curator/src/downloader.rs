@@ -200,7 +200,8 @@ impl RollingDownloaderHandle {
             }
         }
 
-        // 2) Score every candidate for invisible seamless sonic continuity (Camelot + Chroma + BPM + Energy).
+        // 2) Score every candidate for invisible seamless sonic continuity (BPM + Camelot + Chroma + Energy)
+        //    with an explicit penalty for jumping beyond `max_bpm_jump_preferred` when closer tracks exist!
         let weight_sum = (rules.weight_harmonic
             + rules.weight_chroma_continuity
             + rules.weight_bpm
@@ -216,11 +217,20 @@ impl RollingDownloaderHandle {
                 let bpm = cand.metadata.bpm_compatibility(curr.analysis.bpm);
                 let energy = (1.0 - (cand.analysis.energy - target_energy.clamp(0.0, 1.0)).abs())
                     .clamp(0.0, 1.0);
-                let total = (harm * rules.weight_harmonic
+                let mut total = (harm * rules.weight_harmonic
                     + chroma * rules.weight_chroma_continuity
                     + bpm * rules.weight_bpm
                     + energy * rules.weight_energy)
                     / weight_sum;
+                let bpm_diff = (cand.analysis.bpm - curr.analysis.bpm).abs();
+                if rules.tempo_cluster_ordering && bpm_diff > rules.max_bpm_jump_preferred {
+                    let over = (bpm_diff - rules.max_bpm_jump_preferred) / 10.0;
+                    total -= 0.45 * over.clamp(0.45, 1.8);
+                } else if rules.tempo_cluster_ordering
+                    && cand.analysis.bpm >= curr.analysis.bpm - 1.5
+                {
+                    total += 0.05;
+                }
                 (idx, total, chroma, harm)
             })
             .collect();
@@ -642,8 +652,22 @@ fn find_file_bounded(dir: &Path, target_name: &str, max_depth: usize) -> Option<
 }
 
 /// Scans a local folder for audio files, decodes & analyzes them, and sorts them into a
-/// harmonically smooth DJ set order using [`HarmonicEnergySelector`].
+/// smooth tempo-clustered & harmonically coherent DJ set using default [`DjRules`].
 pub fn load_local_crate(dir: &Path, target_energy: f32) -> Result<Vec<LoadedTrack>, String> {
+    load_local_crate_with_rules(dir, target_energy, &DjRules::default())
+}
+
+/// Scans a local folder for audio files, decodes & analyzes them, and orders them honoring `rules.md`:
+/// - When `rules.tempo_cluster_ordering` is `true`, builds a deterministic, smooth ascending club
+///   BPM arc starting inside `[min_bpm - 4, max_bpm + 4]` (e.g. `118 -> 118 -> 125 -> 126 BPM`)
+///   so consecutive songs NEVER whiplash `118 -> 90 -> 118`!
+/// - Evaluates candidate starting tracks inside the lower club cluster by 4-track chain quality
+///   (BPM smoothness + Camelot harmonic match + chroma continuity + energy).
+pub fn load_local_crate_with_rules(
+    dir: &Path,
+    target_energy: f32,
+    rules: &DjRules,
+) -> Result<Vec<LoadedTrack>, String> {
     let files = scan_audio_files(dir)?;
     if files.is_empty() {
         return Err(format!(
@@ -665,32 +689,154 @@ pub fn load_local_crate(dir: &Path, target_energy: f32) -> Result<Vec<LoadedTrac
         return Ok(loaded);
     }
 
-    // Order the crate greedily by Camelot harmonic + BPM + energy compatibility!
-    let selector = HarmonicEnergySelector::balanced();
-    let mut ordered = Vec::with_capacity(loaded.len());
-    let mut played = HashSet::new();
-
-    // Pick a fresh random seed song every session, then walk harmonically from there!
-    let mut seed = fresh_session_seed();
-    let first_idx = (next_rand_u64(&mut seed) as usize) % loaded.len();
-
-    let first = loaded.swap_remove(first_idx);
-    played.insert(first.metadata.id.clone());
-    ordered.push(first);
-
-    while !loaded.is_empty() {
-        let current = &ordered[ordered.len() - 1].metadata;
-        let refs: Vec<&TrackMetadata> = loaded.iter().map(|t| &t.metadata).collect();
-        let next_idx = selector
-            .select_next(current, &refs, &played, target_energy)
-            .and_then(|scored| loaded.iter().position(|t| t.metadata.id == scored.track_id))
-            .unwrap_or(0);
-        let next = loaded.swap_remove(next_idx);
-        played.insert(next.metadata.id.clone());
-        ordered.push(next);
+    if !rules.tempo_cluster_ordering {
+        let selector = HarmonicEnergySelector::from_weights(
+            rules.weight_harmonic,
+            rules.weight_bpm,
+            rules.weight_energy,
+        );
+        let mut ordered = Vec::with_capacity(loaded.len());
+        let mut played = HashSet::new();
+        let mut seed = fresh_session_seed();
+        let first_idx = (next_rand_u64(&mut seed) as usize) % loaded.len();
+        let first = loaded.swap_remove(first_idx);
+        played.insert(first.metadata.id.clone());
+        ordered.push(first);
+        while !loaded.is_empty() {
+            let current = &ordered[ordered.len() - 1].metadata;
+            let refs: Vec<&TrackMetadata> = loaded.iter().map(|t| &t.metadata).collect();
+            let next_idx = selector
+                .select_next(current, &refs, &played, target_energy)
+                .and_then(|scored| loaded.iter().position(|t| t.metadata.id == scored.track_id))
+                .unwrap_or(0);
+            let next = loaded.swap_remove(next_idx);
+            played.insert(next.metadata.id.clone());
+            ordered.push(next);
+        }
+        return Ok(ordered);
     }
 
+    // Tempo-clustered club arc ordering:
+    // Prefer opening inside the club floor window [min_bpm - 4, max_bpm + 4], near its lower edge,
+    // maximizing the 4-song transition chain score (tempo continuity + harmonic + chroma).
+    let club_indices: Vec<usize> = loaded
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.analysis.bpm >= rules.min_bpm - 4.0 && t.analysis.bpm <= rules.max_bpm + 4.0
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let start_pool: Vec<usize> = if club_indices.is_empty() {
+        (0..loaded.len()).collect()
+    } else {
+        club_indices
+    };
+
+    let min_pool_bpm = start_pool
+        .iter()
+        .map(|&i| loaded[i].analysis.bpm)
+        .fold(f32::INFINITY, f32::min);
+
+    let mut best_order: Option<(f32, Vec<usize>)> = None;
+    for &start_idx in &start_pool {
+        // Favor openers in the lower half of the club tempo cluster so energy climbs upward
+        let opener_bpm = loaded[start_idx].analysis.bpm;
+        let opener_penalty = ((opener_bpm - min_pool_bpm) / 16.0).max(0.0) * 0.25;
+        let (chain_score, order) = greedy_tempo_chain(&loaded, start_idx, target_energy, rules, 4);
+        let total = chain_score - opener_penalty;
+        if best_order
+            .as_ref()
+            .is_none_or(|(best_s, _)| total > *best_s)
+        {
+            best_order = Some((total, order));
+        }
+    }
+
+    let final_indices = best_order
+        .map(|(_, ord)| ord)
+        .unwrap_or_else(|| (0..loaded.len()).collect());
+
+    let mut slots: Vec<Option<LoadedTrack>> = loaded.into_iter().map(Some).collect();
+    let mut ordered = Vec::with_capacity(slots.len());
+    for idx in final_indices {
+        if let Some(t) = slots[idx].take() {
+            ordered.push(t);
+        }
+    }
     Ok(ordered)
+}
+
+fn pair_transition_score(
+    curr: &LoadedTrack,
+    cand: &LoadedTrack,
+    target_energy: f32,
+    rules: &DjRules,
+) -> f32 {
+    let weight_sum = (rules.weight_harmonic
+        + rules.weight_chroma_continuity
+        + rules.weight_bpm
+        + rules.weight_energy)
+        .max(f32::EPSILON);
+
+    let harm = curr.analysis.key.compatibility_with(cand.analysis.key);
+    let chroma = chroma_similarity(&curr.analysis.chroma, &cand.analysis.chroma);
+    let bpm = cand.metadata.bpm_compatibility(curr.analysis.bpm);
+    let energy =
+        (1.0 - (cand.analysis.energy - target_energy.clamp(0.0, 1.0)).abs()).clamp(0.0, 1.0);
+
+    let mut total = (harm * rules.weight_harmonic
+        + chroma * rules.weight_chroma_continuity
+        + bpm * rules.weight_bpm
+        + energy * rules.weight_energy)
+        / weight_sum;
+
+    let bpm_diff = (cand.analysis.bpm - curr.analysis.bpm).abs();
+    if bpm_diff > rules.max_bpm_jump_preferred {
+        let over = (bpm_diff - rules.max_bpm_jump_preferred) / 10.0;
+        total -= 0.45 * over.clamp(0.45, 1.8);
+    } else if cand.analysis.bpm >= curr.analysis.bpm - 1.5 {
+        // Gentle upward club progression bonus
+        total += 0.06;
+    }
+    total
+}
+
+fn greedy_tempo_chain(
+    tracks: &[LoadedTrack],
+    start_idx: usize,
+    target_energy: f32,
+    rules: &DjRules,
+    score_first_n: usize,
+) -> (f32, Vec<usize>) {
+    let mut used = vec![false; tracks.len()];
+    let mut order = Vec::with_capacity(tracks.len());
+    used[start_idx] = true;
+    order.push(start_idx);
+
+    let mut chain_score = 0.0_f32;
+    while order.len() < tracks.len() {
+        let curr = &tracks[*order.last().unwrap()];
+        let mut best_next: Option<(usize, f32)> = None;
+        for (i, cand) in tracks.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let s = pair_transition_score(curr, cand, target_energy, rules);
+            if best_next.is_none_or(|(_, bs)| s > bs) {
+                best_next = Some((i, s));
+            }
+        }
+        let Some((next_i, next_s)) = best_next else {
+            break;
+        };
+        if order.len() < score_first_n {
+            chain_score += next_s;
+        }
+        used[next_i] = true;
+        order.push(next_i);
+    }
+    (chain_score, order)
 }
 
 fn fresh_session_seed() -> u64 {

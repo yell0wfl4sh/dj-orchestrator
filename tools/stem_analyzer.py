@@ -272,15 +272,22 @@ def track_beats_on_drums(drums_mono: np.ndarray, full_mono: np.ndarray, sr: int)
     )
     beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop).tolist()
 
-    # Refine BPM from median inter-beat interval (stays within +-4% of true_kick_bpm!)
+    # Refine BPM from multi-bar (16-beat / 8-beat) trimmed median span to eliminate 512-hop quantization bias!
     bpm = true_kick_bpm
-    if len(beat_times) >= 8:
-        ibis = np.diff(beat_times)
-        med_ibi = float(np.median(ibis))
-        if med_ibi > 0.25:
-            cand = 60.0 / med_ibi
-            if abs(cand - true_kick_bpm) / max(true_kick_bpm, 1.0) <= 0.05:
-                bpm = cand
+    span = 16 if len(beat_times) >= 20 else (8 if len(beat_times) >= 10 else 1)
+    if len(beat_times) > span:
+        span_bpms = []
+        for i in range(span, len(beat_times)):
+            dt = beat_times[i] - beat_times[i - span]
+            if dt > 0.25:
+                cand = (60.0 * span) / dt
+                if abs(cand - true_kick_bpm) / max(true_kick_bpm, 1.0) <= 0.06:
+                    span_bpms.append(cand)
+        if span_bpms:
+            span_bpms.sort()
+            lo = (len(span_bpms) * 3) // 10
+            hi = max(lo + 1, (len(span_bpms) * 7) // 10)
+            bpm = float(np.mean(span_bpms[lo:hi]))
 
     # Snap every beat to the exact millisecond drum transient attack!
     beat_times = refine_beats_to_drum_transients(beat_times, drums_mono, sr)

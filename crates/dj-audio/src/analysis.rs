@@ -54,17 +54,26 @@ impl TrackAnalysis {
     }
 
     /// Returns `true` if words/vocals are actively singing at `pos_secs` (avoid switching on words!).
+    ///
+    /// Threshold `0.25` catches softer female verses and hook tails while recognizing clean
+    /// instrumental breath bars (`< 0.25`) so songs NEVER cut mid-sentence!
     pub fn is_vocal_active(&self, pos_secs: f64) -> bool {
         let idx = self.bar_index_at(pos_secs);
         let level = self.bar_vocal_level.get(idx).copied().unwrap_or(0.0);
-        level >= 0.52
+        level >= 0.25
+    }
+
+    /// Returns the bar-level vocal energy (`0.0..=1.0`) at `pos_secs`.
+    pub fn vocal_level_at(&self, pos_secs: f64) -> f32 {
+        let idx = self.bar_index_at(pos_secs);
+        self.bar_vocal_level.get(idx).copied().unwrap_or(0.0)
     }
 
     /// Returns `true` if `pos_secs` is a clean, mostly instrumental groove bar safe to loop directly.
     pub fn is_clean_instrumental_bar(&self, pos_secs: f64) -> bool {
         let idx = self.bar_index_at(pos_secs);
         let level = self.bar_vocal_level.get(idx).copied().unwrap_or(0.5);
-        level < 0.45
+        level < 0.25
     }
 
     /// Returns the track's own native kick punch strength (`0.0..=1.0`) at `pos_secs`.
@@ -76,12 +85,36 @@ impl TrackAnalysis {
             .unwrap_or(self.kick_dominance)
     }
 
-    /// Returns `true` during the final bar right before the track's main `Drop` (for a dramatic
-    /// 1-bar pre-drop kick cut so the Drop slams with maximum club weight!).
+    /// Returns `true` during the final bar right before the track's main `Drop` OR right before
+    /// the track's first explosive Chorus after a sustained instrumental intro (e.g. iconic
+    /// guitar-stab breaks before the main vocal hook!).
     pub fn is_pre_drop_tension_bar(&self, pos_secs: f64) -> bool {
         let bar_secs = (60.0 / f64::from(self.bpm.max(60.0))) * 4.0;
         let dist = self.drop_secs - pos_secs;
-        self.drop_secs > self.first_beat_secs + bar_secs * 2.0 && dist > 0.05 && dist <= bar_secs
+        if self.drop_secs > self.first_beat_secs + bar_secs * 2.0 && dist > 0.05 && dist <= bar_secs
+        {
+            return true;
+        }
+        // Also pull the 909 kick for 1 bar right before the first explosive Chorus following >= 4
+        // vocal-free instrumental bars (lets iconic pre-chorus guitar stabs/fills breathe!).
+        if self.bar_is_chorus.len() >= 8 && self.bar_vocal_level.len() >= 8 {
+            let cur_bar = self.bar_index_at(pos_secs);
+            let next_bar = cur_bar + 1;
+            if next_bar < self.bar_is_chorus.len()
+                && cur_bar >= 4
+                && self.bar_is_chorus[next_bar]
+                && !self.bar_is_chorus[cur_bar]
+                && self.bar_vocal_level.get(next_bar).copied().unwrap_or(0.0) >= 0.60
+            {
+                let prev_inst = self.bar_vocal_level[(cur_bar - 3)..=cur_bar]
+                    .iter()
+                    .all(|&v| v < 0.20);
+                if prev_inst {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn into_metadata(

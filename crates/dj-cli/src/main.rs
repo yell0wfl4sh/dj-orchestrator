@@ -14,7 +14,7 @@ use dj_audio::analysis::analyze_buffer;
 use dj_audio::deck_player::LoadedTrack;
 use dj_audio::dsp::BandGains;
 use dj_audio::io::{render_engine_to_buffer, synth_kiki_desi_track, write_wav};
-use dj_audio::mixer::{AutoDjEngine, DeckSnapshot, MixStyleConfig, MixerSnapshot};
+use dj_audio::mixer::{AutoDjEngine, DeckSnapshot, MixStyleConfig, MixerSnapshot, TransitionPhase};
 use dj_audio::stems::load_track_with_stems;
 use dj_audio::{AudioBuffer, ENGINE_SAMPLE_RATE};
 use dj_core::deck::DeckId;
@@ -23,7 +23,9 @@ use dj_core::planner::{EnergyCurve, HarmonicEnergySelector};
 use dj_core::rules::DjRules;
 use dj_core::track::{CamelotKey, CamelotMode, CueKind, CuePoint, TrackId, TrackMetadata};
 use dj_core::transition::TransitionStyle;
-use dj_curator::{clean_display_title, load_local_crate, MoodProfile, RollingDownloaderHandle};
+use dj_curator::{
+    clean_display_title, load_local_crate_with_rules, MoodProfile, RollingDownloaderHandle,
+};
 
 use crate::web::{start_web_ui, BoothControl};
 
@@ -122,20 +124,17 @@ fn format_rules_summary(path: &Path, r: &DjRules) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or("rules.md");
     format!(
-        "{name} · {} · live-kick {:.0}% · rumble {:.0}% · chorus-hold {} · no-word-cut {}",
+        "{name} · {} · pitch<={:.1}% · voc-SC {:.0}% · voc-flt-bypass {} · live-kick {:.0}% · chorus-hold {}",
         r.source_mode.as_str(),
+        r.max_vocal_pitch_shift_pct,
+        r.vocal_sidechain_amount * 100.0,
+        if r.vocal_filter_bypass { "ON" } else { "OFF" },
         if r.smart_kick_engine {
             r.live_kick_drive * 100.0
         } else {
             0.0
         },
-        r.techno_rumble_amount * 100.0,
         if r.let_chorus_complete { "ON" } else { "OFF" },
-        if r.avoid_switching_on_words {
-            "ON"
-        } else {
-            "OFF"
-        }
     )
 }
 
@@ -225,12 +224,9 @@ fn run_live(args: &[String]) {
 
     if let Some(dir) = local_dir {
         println!("Loading local crate from {} ...", dir.display());
-        match load_local_crate(&dir, 0.72) {
+        match load_local_crate_with_rules(&dir, 0.72, &rules) {
             Ok(tracks) => {
-                println!(
-                    "Loaded & harmonically sorted {} local tracks.",
-                    tracks.len()
-                );
+                println!("Loaded & tempo-clustered {} local tracks.", tracks.len());
                 if let Ok(mut guard) = engine.lock() {
                     for mut track in tracks {
                         track.metadata.title = clean_display_title(&track.metadata.title);
@@ -586,15 +582,19 @@ fn run_render(args: &[String]) {
         .unwrap_or(180.0);
     let max_track_secs: Option<f64> =
         find_flag(args, "--max-track-secs").and_then(|v| v.parse().ok());
+    let max_tracks: Option<usize> = find_flag(args, "--max-tracks").and_then(|v| v.parse().ok());
 
     let mood = MoodProfile::from_input_with_source(&mood_input, rules.source_mode);
-    let tracks = match load_local_crate(&local_dir, 0.72) {
+    let mut tracks = match load_local_crate_with_rules(&local_dir, 0.72, &rules) {
         Ok(t) => t,
         Err(err) => {
             eprintln!("Failed to load crate: {err}");
             std::process::exit(1);
         }
     };
+    if let Some(limit) = max_tracks {
+        tracks.truncate(limit.max(1));
+    }
 
     println!(
         "Rendering {:.0}s '{}' mix from {} tracks using {}...",
@@ -607,18 +607,59 @@ fn run_render(args: &[String]) {
     engine.set_max_track_play_secs(max_track_secs);
     for t in tracks {
         println!(
-            "  + {} ({:.1} BPM, {}, stems={}, vocal {:.0}%, drop @{:.0}s)",
+            "  + {} ({:.2} BPM, {}, stems={}, gain {:.2}x, vocal {:.0}%, pick {:.0}s / drop {:.0}s)",
             clean_display_title(&t.metadata.title),
             t.analysis.bpm,
             t.analysis.key,
             if t.has_stems() { "4-STEM" } else { "stereo" },
+            t.analysis.auto_gain,
             t.analysis.vocal_density * 100.0,
+            t.analysis.pick_in_secs,
             t.analysis.drop_secs
         );
         engine.enqueue_track(t);
     }
 
-    let mut rendered = render_engine_to_buffer(&mut engine, duration_secs);
+    // Render offline while printing timestamped mix telemetry (tracks, BPMs, rates, strategies!)
+    let total_frames = (duration_secs * f64::from(ENGINE_SAMPLE_RATE)).round() as usize;
+    let mut frames = vec![[0.0_f32; 2]; total_frames];
+    let chunk_size = 2048usize;
+    let mut prev_phase = TransitionPhase::Cruising;
+    let mut prev_tracks_played = 0usize;
+    let mut rendered_frames = 0usize;
+
+    for chunk in frames.chunks_mut(chunk_size) {
+        engine.process_block(chunk);
+        rendered_frames += chunk.len();
+        let snap = engine.snapshot();
+        if snap.phase != prev_phase || snap.tracks_played != prev_tracks_played {
+            let t_secs = rendered_frames as f64 / f64::from(ENGINE_SAMPLE_RATE);
+            let mins = (t_secs / 60.0).floor() as u64;
+            let secs = t_secs - (mins as f64) * 60.0;
+            let active_snap = if snap.active_deck == DeckId::A {
+                &snap.deck_a
+            } else {
+                &snap.deck_b
+            };
+            let title = active_snap
+                .title
+                .as_deref()
+                .map(clean_display_title)
+                .unwrap_or_else(|| "<empty>".to_string());
+            println!(
+                "  [{mins:02}:{secs:04.1}] {:<18} | master={:5.2} BPM | A:{:.4}x B:{:.4}x | {} | {}",
+                snap.phase.to_string(),
+                snap.master_bpm,
+                snap.deck_a.playback_rate,
+                snap.deck_b.playback_rate,
+                truncate(&title, 28),
+                snap.transition_reason
+            );
+            prev_phase = snap.phase;
+            prev_tracks_played = snap.tracks_played;
+        }
+    }
+    let mut rendered = AudioBuffer::new(ENGINE_SAMPLE_RATE, frames);
     // Apply a smooth 2.2s musical cosine fade-out at the end of the rendered clip (no hard mid-word cut!)
     let fade_frames = ((rendered.sample_rate as f64) * 2.2) as usize;
     let total_frames = rendered.frames.len();

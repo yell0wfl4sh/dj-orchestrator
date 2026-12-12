@@ -262,24 +262,24 @@ impl TechnoDrumBed {
             ((beat_secs * 0.50 * self.sample_rate) as usize).clamp(64, buf_len - 2);
 
         // 1) Peak-Time Warm Club TR-909 Kick (56 Hz chest punch, 240 Hz scoop, warm 2.0 kHz click)
-        // Sustained 18s drop lift keeps the full post-Drop chorus hitting with chest-thumping weight!
-        let drop_boost = 1.0 + 0.16 * self.drop_boost_env;
+        // Balanced headroom so the kick punches deeply without slamming MasterLimiter into vocal pumping!
+        let drop_boost = 1.0 + 0.10 * self.drop_boost_env;
         if self.drop_boost_env > 0.001 {
-            self.drop_boost_env *= (-1.0 / (18.0 * self.sample_rate)).exp();
+            self.drop_boost_env *= (-1.0 / (14.0 * self.sample_rate)).exp();
         }
-        let kick_raw = if !self.kick_muted && t < 0.23 {
+        let kick_raw = if !self.kick_muted && t < 0.22 {
             let fast_p = (-t * 138.0).exp();
             let body_p = (-t * 30.0).exp();
-            let amp_env = (-t * 13.4).exp();
+            let amp_env = (-t * 13.8).exp();
             let phase = 2.0
                 * PI
-                * (56.0 * t + (152.0 / 138.0) * (1.0 - fast_p) + (50.0 / 30.0) * (1.0 - body_p));
-            let click_imp = (-t * 480.0).exp() * (0.24 + self.white_noise() * 0.06);
-            let click = self.kick_click_bp.process([click_imp, click_imp])[0] * 0.78;
-            let body = phase.sin() * amp_env * 1.42;
-            let sat = (body + click + 0.09 * body * body).tanh();
+                * (55.0 * t + (148.0 / 138.0) * (1.0 - fast_p) + (48.0 / 30.0) * (1.0 - body_p));
+            let click_imp = (-t * 480.0).exp() * (0.22 + self.white_noise() * 0.05);
+            let click = self.kick_click_bp.process([click_imp, click_imp])[0] * 0.72;
+            let body = phase.sin() * amp_env * 1.36;
+            let sat = (body + click + 0.08 * body * body).tanh();
             let shaped = self.kick_scoop.process(self.kick_lp.process([sat, sat]))[0];
-            shaped * 0.88 * drop_boost
+            shaped * 0.72 * drop_boost
         } else {
             0.0
         };
@@ -291,11 +291,11 @@ impl TechnoDrumBed {
         let delayed = self.rumble_buf[idx_a] * 0.48
             + self.rumble_buf[idx_b] * 0.34
             + self.rumble_buf[idx_c] * 0.18;
-        let driven = (delayed * 2.15 + 0.18 * delayed * delayed).tanh();
+        let driven = (delayed * 2.05 + 0.16 * delayed * delayed).tanh();
         let lp1 = self.rumble_lp1.process([driven, driven]);
         let lp2 = self.rumble_lp2.process(lp1);
         let dark = self.rumble_hp.process(lp2)[0];
-        self.rumble_buf[self.rumble_idx] = (kick_raw * 0.98 + dark * 0.54).clamp(-1.2, 1.2);
+        self.rumble_buf[self.rumble_idx] = (kick_raw * 0.98 + dark * 0.50).clamp(-1.2, 1.2);
         self.rumble_idx = (self.rumble_idx + 1) % buf_len;
 
         let rumble = if !self.kick_muted && self.rumble_amount > 0.01 {
@@ -306,7 +306,7 @@ impl TechnoDrumBed {
                 ((bp - 0.20) / 0.16).clamp(0.0, 1.0)
             };
             let tail = (1.0 - ((bp - 0.87).max(0.0) / 0.13)).clamp(0.0, 1.0);
-            dark * 0.54 * self.rumble_amount * duck * tail * drop_boost
+            dark * 0.46 * self.rumble_amount * duck * tail * drop_boost
         } else {
             0.0
         };
@@ -385,39 +385,41 @@ impl TechnoDrumBed {
             .shaker_hp
             .process([n2 * shaker_env * 0.88, n2 * shaker_env * 1.12]);
 
-        // 6) Dark Berlin Tension Sweep (warmer, non-EDM resonant air sweep)
+        // 6) Warm Subtle Club Tension Sweep (no cheesy EDM hiss!)
         let riser = if self.riser_amount > 0.005 {
             let nr1 = self.white_noise();
             let nr2 = self.white_noise();
-            let swell = self.riser_amount * self.riser_amount * 0.16;
-            let pump = 0.55 + 0.45 * (beat_phase as f32);
+            let swell = self.riser_amount * self.riser_amount * 0.10;
+            let pump = 0.60 + 0.40 * (beat_phase as f32);
             self.riser_bp
                 .process([nr1 * swell * pump, nr2 * swell * pump])
         } else {
             [0.0, 0.0]
         };
 
-        // 7) Chest-Caving Bar 13 Drop Impact: Deep 56->32 Hz Mono Sub-Boom + Dark Stereo Air Crash!
+        // 7) Clean Club Drop Impact: Tight Mono Sub-Boom + Tasteful Air Crash!
         let mut impact = [0.0_f32; 2];
         if self.crash_env > 0.002 {
-            let nc1 = self.white_noise() * self.crash_env * 0.18;
-            let nc2 = self.white_noise() * self.crash_env * 0.18;
+            let nc1 = self.white_noise() * self.crash_env * 0.13;
+            let nc2 = self.white_noise() * self.crash_env * 0.13;
             let c = self.crash_lp.process(self.crash_hp.process([nc1, nc2]));
             impact[0] += c[0];
             impact[1] += c[1];
-            self.crash_env *= (-1.0 / (0.72 * self.sample_rate)).exp();
+            self.crash_env *= (-1.0 / (0.68 * self.sample_rate)).exp();
         }
         if self.sub_drop_env > 0.002 {
-            let f = 32.0 + 30.0 * self.sub_drop_env;
+            let f = 34.0 + 26.0 * self.sub_drop_env;
             self.sub_drop_phase = (self.sub_drop_phase + f * inv_sr).fract();
             let sd =
-                ((2.0 * PI * self.sub_drop_phase).sin() * 1.3).tanh() * self.sub_drop_env * 0.38;
+                ((2.0 * PI * self.sub_drop_phase).sin() * 1.15).tanh() * self.sub_drop_env * 0.26;
             impact[0] += sd;
             impact[1] += sd;
-            self.sub_drop_env *= (-1.0 / (0.52 * self.sample_rate)).exp();
+            self.sub_drop_env *= (-1.0 / (0.48 * self.sample_rate)).exp();
         }
 
-        let hat_gain = 0.12 * (0.45 + 0.55 * self.perc_blend + 0.25 * self.ride_lift);
+        // When perc_blend == 0.0 (e.g. vintage 1970s live drumkits), completely mute synthetic
+        // offbeat hats so R.D. Burman's real acoustic cymbals/hats swing cleanly over our 909 sub-kick!
+        let hat_gain = 0.12 * (self.perc_blend * 0.95 + 0.25 * self.ride_lift);
         let l = (kick_raw + rumble + hat_raw[0] * hat_gain + clap[0] + shaker[0]) * self.level
             + riser[0]
             + impact[0];
@@ -458,24 +460,24 @@ impl HarmonicBridgePad {
             phase_detune: 0.0,
             level: 0.0,
             target_level: 0.0,
-            filter_open: 0.35,
-            smooth: 1.0 - (-1.0 / (0.06 * sample_rate)).exp(),
-            warm_lp: Biquad::lowpass(sample_rate, 680.0, 1.35),
+            filter_open: 0.30,
+            smooth: 1.0 - (-1.0 / (0.08 * sample_rate)).exp(),
+            warm_lp: Biquad::lowpass(sample_rate, 480.0, 0.707),
         }
     }
 
     pub fn set_target(&mut self, root_hz: f32, level: f32) {
-        self.set_target_with_filter(root_hz, level, 0.40);
+        self.set_target_with_filter(root_hz, level, 0.35);
     }
 
     pub fn set_target_with_filter(&mut self, root_hz: f32, level: f32, filter_open: f32) {
         self.target_freq_hz = root_hz.clamp(55.0, 260.0);
-        self.target_level = level.clamp(0.0, 0.70);
+        self.target_level = level.clamp(0.0, 0.35);
         let fo = filter_open.clamp(0.0, 1.0);
         if (fo - self.filter_open).abs() > 0.015 {
             self.filter_open = fo;
-            let cutoff = 260.0 * (1_850.0_f32 / 260.0).powf(fo);
-            self.warm_lp.set_lowpass(self.sample_rate, cutoff, 1.55);
+            let cutoff = 240.0 * (950.0_f32 / 240.0).powf(fo);
+            self.warm_lp.set_lowpass(self.sample_rate, cutoff, 0.707);
         }
     }
 
@@ -483,7 +485,7 @@ impl HarmonicBridgePad {
         self.level
     }
 
-    /// Generates one stereo frame of dark pulsing Berlin hypnotic pad + 16th resonant pulse.
+    /// Generates one stereo frame of warm analog sine + soft fifth bridge pad (ZERO harsh sawtooth buzz!).
     #[inline]
     pub fn next_frame(&mut self, beat_phase: f64) -> [f32; 2] {
         self.level += (self.target_level - self.level) * self.smooth;
@@ -496,29 +498,27 @@ impl HarmonicBridgePad {
         let inv_sr = 1.0 / self.sample_rate;
         let f_root = self.freq_hz * 2.0;
         let f_fifth = f_root * 1.498_307;
-        let f_min3 = f_root * 1.189_207;
-        let f_det = f_root * 1.0045;
+        let f_oct = f_root * 2.0;
+        let f_det = f_root * 1.003;
 
         self.phase_root = (self.phase_root + f_root * inv_sr).fract();
         self.phase_fifth = (self.phase_fifth + f_fifth * inv_sr).fract();
-        self.phase_oct = (self.phase_oct + f_min3 * inv_sr).fract();
+        self.phase_oct = (self.phase_oct + f_oct * inv_sr).fract();
         self.phase_detune = (self.phase_detune + f_det * inv_sr).fract();
 
-        let saw_root =
-            (self.phase_root * 2.0 - 1.0) * 0.35 + (2.0 * PI * self.phase_root).sin() * 0.65;
-        let saw_det =
-            (self.phase_detune * 2.0 - 1.0) * 0.35 + (2.0 * PI * self.phase_detune).sin() * 0.65;
+        let s_root = (2.0 * PI * self.phase_root).sin();
+        let s_det = (2.0 * PI * self.phase_detune).sin();
         let s_fifth = (2.0 * PI * self.phase_fifth).sin();
-        let s_min3 = (2.0 * PI * self.phase_oct).sin();
+        // Pure open octave + fifth (no minor 3rd clash on major Bollywood songs!)
+        let s_oct = (2.0 * PI * self.phase_oct).sin();
 
         let bp = beat_phase as f32;
-        let pump = (1.0 - (-(bp * 8.5)).exp()).clamp(0.10, 1.0);
-        let pulse16 = 0.72 + 0.28 * (1.0 - ((bp * 4.0).fract()));
-        let raw_l = (saw_root * 0.42 + s_fifth * 0.26 + s_min3 * 0.16 + saw_det * 0.16) * 0.28;
-        let raw_r = (saw_det * 0.42 + s_fifth * 0.26 + s_min3 * 0.16 + saw_root * 0.16) * 0.28;
+        let pump = (1.0 - (-(bp * 6.5)).exp()).clamp(0.18, 1.0);
+        let raw_l = (s_root * 0.48 + s_fifth * 0.28 + s_oct * 0.10 + s_det * 0.14) * 0.24;
+        let raw_r = (s_det * 0.48 + s_fifth * 0.28 + s_oct * 0.10 + s_root * 0.14) * 0.24;
 
         let warm = self.warm_lp.process([raw_l, raw_r]);
-        let g = self.level * pump * pulse16;
+        let g = self.level * pump;
         [warm[0] * g, warm[1] * g]
     }
 }
