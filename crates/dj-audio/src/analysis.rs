@@ -16,6 +16,8 @@ pub struct TrackAnalysis {
     pub chroma: [f32; 12],
     /// Normalized vocal/lyric prominence (`0.0` = pure percussive groove, `1.0` = lyrics-heavy).
     pub vocal_density: f32,
+    /// How strong the track's own native `<180Hz` kick punch is (`0.0` = acoustic/soft, `1.0` = heavy club kick).
+    pub kick_dominance: f32,
     pub energy: f32,
     pub rms_db: f32,
     /// Linear gain multiplier to normalize loudness to `-11.5 dBFS` RMS target.
@@ -30,6 +32,8 @@ pub struct TrackAnalysis {
     pub clean_loop_secs: f64,
     /// Normalized per-bar vocal intensity (`0.0..=1.0`) starting at `first_beat_secs`.
     pub bar_vocal_level: Vec<f32>,
+    /// Normalized per-bar native kick strength (`0.0..=1.0`) starting at `first_beat_secs`.
+    pub bar_kick_level: Vec<f32>,
     /// Per-bar chorus block mask (true while a chorus is actively playing — never cut mid-chorus!).
     pub bar_is_chorus: Vec<bool>,
     pub cues: Vec<CuePoint>,
@@ -61,6 +65,23 @@ impl TrackAnalysis {
         let idx = self.bar_index_at(pos_secs);
         let level = self.bar_vocal_level.get(idx).copied().unwrap_or(0.5);
         level < 0.45
+    }
+
+    /// Returns the track's own native kick punch strength (`0.0..=1.0`) at `pos_secs`.
+    pub fn native_kick_at(&self, pos_secs: f64) -> f32 {
+        let idx = self.bar_index_at(pos_secs);
+        self.bar_kick_level
+            .get(idx)
+            .copied()
+            .unwrap_or(self.kick_dominance)
+    }
+
+    /// Returns `true` during the final bar right before the track's main `Drop` (for a dramatic
+    /// 1-bar pre-drop kick cut so the Drop slams with maximum club weight!).
+    pub fn is_pre_drop_tension_bar(&self, pos_secs: f64) -> bool {
+        let bar_secs = (60.0 / f64::from(self.bpm.max(60.0))) * 4.0;
+        let dist = self.drop_secs - pos_secs;
+        self.drop_secs > self.first_beat_secs + bar_secs * 2.0 && dist > 0.05 && dist <= bar_secs
     }
 
     pub fn into_metadata(
@@ -131,6 +152,7 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
             key: CamelotKey::new(8, CamelotMode::A).expect("valid key"),
             chroma: [1.0 / 12.0; 12],
             vocal_density: 0.4,
+            kick_dominance: 0.5,
             energy: 0.5,
             rms_db: -14.0,
             auto_gain: 1.0,
@@ -139,6 +161,7 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
             mix_out_secs: 0.0,
             clean_loop_secs: 0.0,
             bar_vocal_level: Vec::new(),
+            bar_kick_level: Vec::new(),
             bar_is_chorus: Vec::new(),
             cues: Vec::new(),
         };
@@ -190,8 +213,19 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
     let target_rms = 0.266_f32;
     let auto_gain = (target_rms / rms).clamp(0.45, 2.8);
 
-    // Compute vocal/lyric density from vocal-to-kick energy balance + syllabic modulation.
+    // Compute vocal/lyric density & native kick punch dominance.
     let vocal_density = estimate_vocal_density(&vocal_env, &kick_env, &full_env);
+    let mean_kick_e = if kick_env.is_empty() {
+        0.0
+    } else {
+        kick_env.iter().sum::<f32>() / kick_env.len() as f32
+    };
+    let mean_full_e = if full_env.is_empty() {
+        1e-5
+    } else {
+        (full_env.iter().sum::<f32>() / full_env.len() as f32).max(1e-5)
+    };
+    let kick_dominance = ((mean_kick_e / mean_full_e) * 1.45).clamp(0.10, 0.98);
 
     // Positive onset strength function (weighted toward kicks + percussive transients).
     let mut onset = Vec::with_capacity(kick_env.len());
@@ -235,6 +269,7 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
         key,
         chroma,
         vocal_density,
+        kick_dominance,
         energy,
         rms_db,
         auto_gain,
@@ -243,6 +278,7 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
         mix_out_secs: structure.mix_out_secs,
         clean_loop_secs: structure.clean_loop_secs,
         bar_vocal_level: structure.bar_vocal_level,
+        bar_kick_level: structure.bar_kick_level,
         bar_is_chorus: structure.bar_is_chorus,
         cues: structure.cues,
     }
@@ -496,6 +532,7 @@ struct TrackStructure {
     mix_out_secs: f64,
     clean_loop_secs: f64,
     bar_vocal_level: Vec<f32>,
+    bar_kick_level: Vec<f32>,
     bar_is_chorus: Vec<bool>,
     cues: Vec<CuePoint>,
 }
@@ -526,6 +563,7 @@ fn detect_structural_cues(
             mix_out_secs: (duration_secs * 0.65).max(0.0),
             clean_loop_secs: first_beat_secs,
             bar_vocal_level: Vec::new(),
+            bar_kick_level: Vec::new(),
             bar_is_chorus: Vec::new(),
             cues,
         };
@@ -565,6 +603,7 @@ fn detect_structural_cues(
             mix_out_secs: mix_out,
             clean_loop_secs: first_beat_secs,
             bar_vocal_level: vec![0.4; num_bars],
+            bar_kick_level: vec![0.5; num_bars],
             bar_is_chorus: vec![false; num_bars],
             cues,
         };
@@ -574,12 +613,14 @@ fn detect_structural_cues(
     let max_vocal = bar_vocal.iter().copied().fold(0.0_f32, f32::max).max(1e-5);
     let max_full = bar_full.iter().copied().fold(0.0_f32, f32::max).max(1e-5);
 
-    // Normalized per-bar vocal intensity (combining relative vocal loudness + vocal-to-kick prominence)
+    // Normalized per-bar vocal intensity and native kick strength
     let mut bar_vocal_level = Vec::with_capacity(num_bars);
+    let mut bar_kick_level = Vec::with_capacity(num_bars);
     for b in 0..num_bars {
         let v_rel = (bar_vocal[b] / max_vocal).clamp(0.0, 1.0);
         let v_dom = (bar_vocal[b] / (bar_vocal[b] + bar_kick[b] * 0.9 + 1e-5)).clamp(0.0, 1.0);
         bar_vocal_level.push((v_rel * 0.65 + v_dom * 0.35).clamp(0.0, 1.0));
+        bar_kick_level.push((bar_kick[b] / max_kick).clamp(0.0, 1.0));
     }
 
     // Detect unbroken Chorus blocks in 4-bar phrases:
@@ -710,6 +751,7 @@ fn detect_structural_cues(
         mix_out_secs,
         clean_loop_secs,
         bar_vocal_level,
+        bar_kick_level,
         bar_is_chorus,
         cues,
     }

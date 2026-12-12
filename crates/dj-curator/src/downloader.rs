@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dj_audio::analysis::chroma_similarity;
 use dj_audio::deck_player::LoadedTrack;
@@ -359,15 +359,20 @@ fn run_prefetch_loop(
     state: Arc<Mutex<PrefetchState>>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let mood_dir = download_root.join(&mood.slug);
+    let mood_dir = download_root.join(&mood.cache_folder);
     let _ = fs::create_dir_all(&mood_dir);
+
+    let mut rng_seed = fresh_session_seed();
+    let mut queries = mood.queries.clone();
+    shuffle_with_seed(&mut queries, &mut rng_seed);
 
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut query_idx = 0usize;
     let mut round = 1usize;
 
-    // First, ingest any already-cached audio files in the mood folder for instant startup!
-    if let Ok(existing) = scan_audio_files(&mood_dir) {
+    // Shuffle cached audio files too so every new session starts with a fresh random seed song!
+    if let Ok(mut existing) = scan_audio_files(&mood_dir) {
+        shuffle_with_seed(&mut existing, &mut rng_seed);
         for path in existing {
             if stop_flag.load(Ordering::Relaxed) {
                 return;
@@ -391,20 +396,21 @@ fn run_prefetch_loop(
             continue;
         }
 
-        if mood.queries.is_empty() {
+        if queries.is_empty() {
             thread::sleep(Duration::from_secs(2));
             continue;
         }
 
-        let base_query = &mood.queries[query_idx % mood.queries.len()];
+        let base_query = &queries[query_idx % queries.len()];
         let query = if round == 1 {
             base_query.clone()
         } else {
-            format!("{base_query} mix version {round}")
+            format!("{base_query} live version {round}")
         };
         query_idx += 1;
-        if query_idx.is_multiple_of(mood.queries.len()) {
+        if query_idx.is_multiple_of(queries.len()) {
             round += 1;
+            shuffle_with_seed(&mut queries, &mut rng_seed);
         }
 
         if let Ok(mut st) = state.lock() {
@@ -630,17 +636,9 @@ pub fn load_local_crate(dir: &Path, target_energy: f32) -> Result<Vec<LoadedTrac
     let mut ordered = Vec::with_capacity(loaded.len());
     let mut played = HashSet::new();
 
-    // Start with the track closest to warm-up energy.
-    let first_idx = loaded
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            (a.metadata.energy - 0.50)
-                .abs()
-                .total_cmp(&(b.metadata.energy - 0.50).abs())
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+    // Pick a fresh random seed song every session, then walk harmonically from there!
+    let mut seed = fresh_session_seed();
+    let first_idx = (next_rand_u64(&mut seed) as usize) % loaded.len();
 
     let first = loaded.swap_remove(first_idx);
     played.insert(first.metadata.id.clone());
@@ -659,6 +657,34 @@ pub fn load_local_crate(dir: &Path, target_energy: f32) -> Result<Vec<LoadedTrac
     }
 
     Ok(ordered)
+}
+
+fn fresh_session_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x5EED_CAFE);
+    let pid = u64::from(std::process::id());
+    nanos ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn next_rand_u64(state: &mut u64) -> u64 {
+    // SplitMix64 PRNG for crisp session-unique Fisher-Yates shuffles.
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn shuffle_with_seed<T>(slice: &mut [T], seed: &mut u64) {
+    if slice.len() <= 1 {
+        return;
+    }
+    for i in (1..slice.len()).rev() {
+        let j = (next_rand_u64(seed) as usize) % (i + 1);
+        slice.swap(i, j);
+    }
 }
 
 fn deterministic_unit_roll(step: usize, salt_a: usize, salt_b: usize) -> f32 {

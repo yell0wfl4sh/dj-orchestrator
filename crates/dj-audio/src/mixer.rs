@@ -214,6 +214,11 @@ pub struct MixerSnapshot {
     pub cruise_budget_secs: f64,
     pub techno_bed_level: f32,
     pub techno_bed_intensity: f32,
+    pub smart_kick_enabled: bool,
+    pub live_kick_drive: f32,
+    pub sub_carve_pct: f32,
+    pub sidechain_pct: f32,
+    pub pre_drop_cut_active: bool,
     pub harmonic_pad_level: f32,
     pub queued_count: usize,
     pub queued_tracks: Vec<QueuedTrackInfo>,
@@ -318,6 +323,9 @@ pub struct AutoDjEngine {
     bridge_pad: HarmonicBridgePad,
     limiter: MasterLimiter,
     meters: LiveMeterTracker,
+    live_sub_carve_pct: f32,
+    live_sidechain_depth: f32,
+    live_pre_drop_cut: bool,
     tracks_played: usize,
     paused: bool,
     force_mix_now: Option<TransitionKind>,
@@ -349,6 +357,9 @@ impl AutoDjEngine {
             bridge_pad: HarmonicBridgePad::new(sr),
             limiter: MasterLimiter::new(sr),
             meters: LiveMeterTracker::new(sr),
+            live_sub_carve_pct: 0.0,
+            live_sidechain_depth: 0.0,
+            live_pre_drop_cut: false,
             tracks_played: 0,
             paused: false,
             force_mix_now: None,
@@ -400,8 +411,10 @@ impl AutoDjEngine {
     }
 
     pub fn set_techno_bed_intensity(&mut self, intensity: f32) {
-        self.config.techno_bed_intensity = intensity.clamp(0.0, 1.0);
-        self.rules.techno_bed_intensity = self.config.techno_bed_intensity;
+        let clamped = intensity.clamp(0.0, 1.0);
+        self.config.techno_bed_intensity = clamped;
+        self.rules.techno_bed_intensity = clamped;
+        self.rules.live_kick_drive = clamped;
     }
 
     /// Clears waiting queued tracks (e.g. when switching moods live) without interrupting playback.
@@ -521,6 +534,11 @@ impl AutoDjEngine {
             cruise_budget_secs,
             techno_bed_level: self.drum_bed.level(),
             techno_bed_intensity: self.config.techno_bed_intensity,
+            smart_kick_enabled: self.rules.smart_kick_engine,
+            live_kick_drive: self.rules.live_kick_drive,
+            sub_carve_pct: self.live_sub_carve_pct,
+            sidechain_pct: self.live_sidechain_depth,
+            pre_drop_cut_active: self.live_pre_drop_cut,
             harmonic_pad_level: self.bridge_pad.level(),
             queued_count: self.queue.len(),
             queued_tracks: self
@@ -588,14 +606,37 @@ impl AutoDjEngine {
             self.maybe_start_transition(beat_phase);
         }
 
-        // Update Seamless Thread or Wordplay Surprise choreography.
+        // Update Seamless Thread / Wordplay choreography OR full-time Smart Live Kick Remix engine.
         self.update_transition();
 
-        // Mix Deck A + Deck B + 909 Techno Bed + Key-Locked Harmonic Bridge Pad into master bus.
-        let a = self.deck_a.next_frame(self.master_bpm);
-        let b = self.deck_b.next_frame(self.master_bpm);
-        let bed = self.drum_bed.next_frame(beat_phase, self.master_bpm);
-        let pad = self.bridge_pad.next_frame(beat_phase);
+        // Lock 909 drum rack + FL sidechain pump directly to the active track's analyzed beat grid
+        // while cruising (so kicks NEVER drift off original Hindi tracks!), or to master clock during transitions.
+        let (drum_phase, drum_beat_in_bar) = if self.transition.is_none() {
+            self.deck_ref(self.active_deck)
+                .grid_beat_position()
+                .unwrap_or((beat_phase, (curr_beat_floor % 4) as u8))
+        } else {
+            (beat_phase, (curr_beat_floor % 4) as u8)
+        };
+
+        // Mix Deck A + Deck B + 909/Rumble Techno Rack + Key-Locked Harmonic Bridge Pad.
+        let mut a = self.deck_a.next_frame(self.master_bpm);
+        let mut b = self.deck_b.next_frame(self.master_bpm);
+
+        // Apply smooth FL-Studio style rhythmic sidechain ducking on the original song around every 909 kick!
+        if self.live_sidechain_depth > 0.005 && !self.live_pre_drop_cut {
+            let bp = drum_phase as f32;
+            let duck = (1.0 - self.live_sidechain_depth * (-bp * 8.5).exp()).clamp(0.32, 1.0);
+            a[0] *= duck;
+            a[1] *= duck;
+            b[0] *= duck;
+            b[1] *= duck;
+        }
+
+        let bed = self
+            .drum_bed
+            .next_frame(drum_phase, drum_beat_in_bar, self.master_bpm);
+        let pad = self.bridge_pad.next_frame(drum_phase);
 
         let sum = [a[0] + b[0] + bed[0] + pad[0], a[1] + b[1] + bed[1] + pad[1]];
         let out = self.limiter.process(sum);
@@ -762,10 +803,83 @@ impl AutoDjEngine {
         });
     }
 
+    fn update_smart_cruise_kick(&mut self) {
+        self.bridge_pad.set_target(110.0, 0.0);
+
+        if !self.rules.smart_kick_engine || self.rules.live_kick_drive <= 0.01 {
+            self.drum_bed.set_level(0.0);
+            self.live_sub_carve_pct = 0.0;
+            self.live_sidechain_depth = 0.0;
+            self.live_pre_drop_cut = false;
+            self.deck_mut(self.active_deck)
+                .set_bands(BandGains::unity());
+            return;
+        }
+
+        let active_id = self.active_deck;
+        let info = {
+            let deck = self.deck_ref(active_id);
+            let pos = deck.position_secs();
+            deck.track().map(|t| {
+                (
+                    t.analysis.native_kick_at(pos),
+                    t.analysis.kick_dominance,
+                    camelot_root_hz(t.analysis.key),
+                    self.rules.pre_drop_kick_cut && t.analysis.is_pre_drop_tension_bar(pos),
+                )
+            })
+        };
+
+        let Some((native_kick, kick_dom, root_hz, pre_drop_cut)) = info else {
+            self.drum_bed.set_level(0.0);
+            self.live_sub_carve_pct = 0.0;
+            self.live_sidechain_depth = 0.0;
+            self.live_pre_drop_cut = false;
+            return;
+        };
+
+        // Intelligently adapt kick injection to the song's own percussion on this bar:
+        // - Soft/acoustic/vocal Hindi sections get full driving KI/KI 909 + Berlin rumble!
+        // - Bars that already have massive native club kicks get tasteful reinforcement without mud.
+        let adaptive_scale = if native_kick < 0.55 {
+            1.0
+        } else if native_kick < 0.78 {
+            0.82
+        } else {
+            (1.0 - 0.42 * kick_dom).clamp(0.45, 0.80)
+        };
+
+        let effective_kick = (self.rules.live_kick_drive * adaptive_scale).clamp(0.0, 1.0);
+        self.drum_bed
+            .configure_groove(root_hz, self.rules.techno_rumble_amount, pre_drop_cut);
+        self.drum_bed.set_level(effective_kick);
+
+        // Automatically carve a clean <140Hz sub pocket in the original track so our 909 + rumble hits clean!
+        let carve = if pre_drop_cut {
+            0.15
+        } else {
+            (effective_kick * self.rules.auto_sub_carve).clamp(0.0, 0.85)
+        };
+        let orig_sub = (1.0 - carve).clamp(0.16, 1.0);
+        self.deck_mut(active_id).set_bands(BandGains {
+            sub: orig_sub,
+            low_mid: 1.0,
+            mid: 1.0,
+            high: 1.0,
+        });
+
+        self.live_sub_carve_pct = carve;
+        self.live_sidechain_depth = if pre_drop_cut {
+            0.0
+        } else {
+            (effective_kick * self.rules.sidechain_ducking).clamp(0.0, 0.65)
+        };
+        self.live_pre_drop_cut = pre_drop_cut;
+    }
+
     fn update_transition(&mut self) {
         let Some(mut tr) = self.transition.take() else {
-            self.drum_bed.set_level(0.0);
-            self.bridge_pad.set_target(110.0, 0.0);
+            self.update_smart_cruise_kick();
             return;
         };
 
@@ -776,6 +890,19 @@ impl AutoDjEngine {
         self.master_bpm = tr.start_bpm + (tr.target_bpm - tr.start_bpm) * smoothstep(p);
         let pad_hz = tr.from_root_hz + (tr.to_root_hz - tr.from_root_hz) * smoothstep(p);
         let pad_max = self.config.harmonic_drone_glue;
+        self.live_pre_drop_cut = false;
+        self.drum_bed
+            .configure_groove(pad_hz, self.rules.techno_rumble_amount, false);
+        self.live_sidechain_depth = if self.rules.smart_kick_engine {
+            (self.drum_bed.level() * self.rules.sidechain_ducking * 0.75).clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+        self.live_sub_carve_pct = if self.rules.smart_kick_engine {
+            (self.drum_bed.level() * self.rules.auto_sub_carve * 0.65).clamp(0.0, 0.75)
+        } else {
+            0.0
+        };
 
         match tr.kind {
             TransitionKind::SeamlessThread => {
@@ -799,7 +926,9 @@ impl AutoDjEngine {
             in_deck.set_filter(0.0);
 
             self.active_deck = tr.to_deck;
-            self.drum_bed.set_level(0.0);
+            if !self.rules.smart_kick_engine {
+                self.drum_bed.set_level(0.0);
+            }
             self.bridge_pad.set_target(pad_hz, 0.0);
             return;
         }
@@ -816,7 +945,19 @@ impl AutoDjEngine {
         pad_max: f32,
     ) {
         let fl_beats = self.config.fl_loop_beats;
-        let bed_max = self.config.techno_bed_intensity;
+        let bed_max = self
+            .config
+            .techno_bed_intensity
+            .max(if self.rules.smart_kick_engine {
+                self.rules.live_kick_drive
+            } else {
+                0.0
+            });
+        let bed_floor = if self.rules.smart_kick_engine {
+            self.rules.live_kick_drive * 0.65
+        } else {
+            0.0
+        };
         let master_bpm = self.master_bpm;
 
         if p < 0.375 {
@@ -839,7 +980,7 @@ impl AutoDjEngine {
             });
             in_deck.set_filter(0.58 - 0.38 * t);
 
-            self.drum_bed.set_level(bed_max * 0.25 * t);
+            self.drum_bed.set_level(bed_floor.max(bed_max * 0.35 * t));
             self.bridge_pad
                 .set_target(pad_hz, pad_max * (0.35 + 0.65 * t));
         } else if p < 0.625 {
@@ -952,7 +1093,8 @@ impl AutoDjEngine {
             out_deck.set_delay(0.55 * (1.0 - t), 0.62 * (1.0 - t * 0.5), master_bpm);
             out_deck.set_fader((1.0 - t).powf(1.4));
 
-            self.drum_bed.set_level(bed_max * (1.0 - t));
+            self.drum_bed
+                .set_level(bed_floor + (bed_max - bed_floor) * (1.0 - t));
             self.bridge_pad
                 .set_target(pad_hz, pad_max * 0.75 * (1.0 - t));
         }
@@ -1294,5 +1436,53 @@ mod tests {
             TransitionPhase::Cruising,
             "should smoothly start mixing right after the chorus completes!"
         );
+    }
+
+    #[test]
+    fn smart_kick_engine_injects_kicks_and_carves_sub_while_cruising() {
+        let rules = DjRules {
+            smart_kick_engine: true,
+            live_kick_drive: 0.75,
+            auto_sub_carve: 0.70,
+            sidechain_ducking: 0.35,
+            skip_slow_intros: false,
+            ..Default::default()
+        };
+        let mut engine = AutoDjEngine::with_rules(MixStyleConfig::kiki_desi_techno(), rules);
+        let buf = synth_kiki_desi_track(128.0, 220.0, 20.0, 1);
+        let mut analysis = analyze_buffer(&buf);
+        analysis.bar_kick_level = vec![0.25; 20];
+        analysis.kick_dominance = 0.25;
+        let meta = analysis.into_metadata(
+            "orig-1",
+            "Original Hindi Acoustic",
+            "Artist",
+            "synth://orig",
+            buf.duration_secs(),
+        );
+        engine.enqueue_track(LoadedTrack {
+            metadata: meta,
+            analysis,
+            buffer: Arc::new(buf),
+        });
+
+        let mut block = vec![[0.0_f32; 2]; 2048];
+        for _ in 0..20 {
+            engine.process_block(&mut block);
+        }
+
+        let snap = engine.snapshot();
+        assert!(snap.smart_kick_enabled);
+        assert!(
+            snap.techno_bed_level > 0.55,
+            "smart kick should be actively pumping during cruise, got {}",
+            snap.techno_bed_level
+        );
+        assert!(
+            snap.sub_carve_pct > 0.35,
+            "should carve sub pocket on original track, got {}",
+            snap.sub_carve_pct
+        );
+        assert!(snap.sidechain_pct > 0.15);
     }
 }

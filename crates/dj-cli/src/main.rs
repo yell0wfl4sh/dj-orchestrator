@@ -60,6 +60,7 @@ fn print_help() {
     println!("               --lookahead <N>      Songs to keep downloaded ahead (default: 5)");
     println!("               --port <PORT>        Local Web UI port (default: 7777)");
     println!("               --open               Automatically open the Web UI in your browser");
+    println!("               --paused             Start paused (prefetches next 5 songs silently until you press Play)");
     println!("               --no-ui              Disable the embedded Web UI server");
     println!("               --local-dir <path>   Mix a local folder of Hindi/Indian/techno audio files instead");
     println!("               --record <file.wav>  Optionally record the live set to a WAV file");
@@ -122,16 +123,16 @@ fn format_rules_summary(path: &Path, r: &DjRules) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or("rules.md");
     format!(
-        "{name} · max {:.0}s/lyr {:.0}s · chorus-hold {} · no-word-cut {} · clean-loop {}",
-        r.max_play_secs,
-        r.lyrics_heavy_max_secs,
+        "{name} · {} · live-kick {:.0}% · rumble {:.0}% · chorus-hold {} · no-word-cut {}",
+        r.source_mode.as_str(),
+        if r.smart_kick_engine {
+            r.live_kick_drive * 100.0
+        } else {
+            0.0
+        },
+        r.techno_rumble_amount * 100.0,
         if r.let_chorus_complete { "ON" } else { "OFF" },
         if r.avoid_switching_on_words {
-            "ON"
-        } else {
-            "OFF"
-        },
-        if r.loop_clean_instrumental_tune {
             "ON"
         } else {
             "OFF"
@@ -163,21 +164,30 @@ fn run_live(args: &[String]) {
         .unwrap_or(7777);
     let no_ui = has_flag(args, "--no-ui");
     let should_open = has_flag(args, "--open");
+    let start_paused = has_flag(args, "--paused");
     let local_dir = find_flag(args, "--local-dir").map(PathBuf::from);
     let record_path = find_flag(args, "--record").map(PathBuf::from);
     let max_track_secs: Option<f64> =
         find_flag(args, "--max-track-secs").and_then(|v| v.parse().ok());
 
     let (mut rules, mut last_rules_mtime) = load_rules_or_default(&rules_path);
-    let mut mood = MoodProfile::from_input(&mood_input);
+    let mut mood = MoodProfile::from_input_with_source(&mood_input, rules.source_mode);
     let is_local_mode = local_dir.is_some();
 
     println!("=== dj-orchestrator LIVE BOOTH ===");
-    println!("Mood:  {} — {}", mood.slug, mood.description);
+    println!(
+        "Mood:  {} [{}] — {}",
+        mood.slug,
+        rules.source_mode.as_str(),
+        mood.description
+    );
     println!("Rules: {}", format_rules_summary(&rules_path, &rules));
 
     let mut engine_inner = AutoDjEngine::with_rules(mood.mix_style.clone(), rules.clone());
     engine_inner.set_max_track_play_secs(max_track_secs);
+    if start_paused {
+        engine_inner.set_paused(true);
+    }
 
     let engine = Arc::new(Mutex::new(engine_inner));
     let engine_queue_depth = Arc::new(Mutex::new(0usize));
@@ -186,6 +196,7 @@ fn run_live(args: &[String]) {
         engine: Arc::clone(&engine),
         mood_slug: mood.slug.clone(),
         mood_description: mood.description.clone(),
+        source_mode: rules.source_mode.as_str().to_string(),
         rules_summary: format_rules_summary(&rules_path, &rules),
         lookahead,
         local_mode: is_local_mode,
@@ -243,7 +254,7 @@ fn run_live(args: &[String]) {
     } else {
         println!(
             "Starting rolling mood downloader: keeping next {lookahead} tracks buffered in {} ...",
-            queue_dir.join(&mood.slug).display()
+            queue_dir.join(&mood.cache_folder).display()
         );
         let handle = RollingDownloaderHandle::start(
             mood.clone(),
@@ -329,13 +340,27 @@ fn run_live(args: &[String]) {
             if current_mtime.is_some() && current_mtime != last_rules_mtime {
                 if let Ok(updated) = DjRules::load_from_file(&rules_path) {
                     last_rules_mtime = current_mtime;
+                    let source_changed = updated.source_mode != rules.source_mode;
                     rules = updated;
                     let summary = format_rules_summary(&rules_path, &rules);
                     println!("\n>> [RULES HOT-RELOADED] {summary}");
                     if let Ok(mut eng) = engine.lock() {
                         eng.apply_rules(rules.clone());
                     }
+                    if source_changed && !is_local_mode {
+                        mood = MoodProfile::from_input_with_source(&mood.slug, rules.source_mode);
+                        if let Some(mut old_dl) = downloader.take() {
+                            old_dl.stop();
+                        }
+                        downloader = Some(RollingDownloaderHandle::start(
+                            mood.clone(),
+                            queue_dir.clone(),
+                            lookahead,
+                            Arc::clone(&engine_queue_depth),
+                        ));
+                    }
                     if let Ok(mut ctx) = booth.lock() {
+                        ctx.source_mode = rules.source_mode.as_str().to_string();
                         ctx.rules_summary = summary;
                     }
                 }
@@ -348,7 +373,7 @@ fn run_live(args: &[String]) {
             .ok()
             .and_then(|mut ctx| ctx.pending_mood_change.take());
         if let Some(new_mood_str) = requested_mood {
-            let new_mood = MoodProfile::from_input(&new_mood_str);
+            let new_mood = MoodProfile::from_input_with_source(&new_mood_str, rules.source_mode);
             println!(
                 "\n>> [MOOD SWITCH] {} — {}",
                 new_mood.slug, new_mood.description
@@ -458,7 +483,7 @@ fn run_live(args: &[String]) {
 
 fn print_hud(snap: &MixerSnapshot, downloader: Option<&RollingDownloaderHandle>) {
     println!(
-        "\n[BAR {:03}.{} | {:.1} BPM | {} {} {:>3.0}% | CRUISE {:.0}/{:.0}s | PAD {:.0}% | 909 {:.0}%]",
+        "\n[BAR {:03}.{} | {:.1} BPM | {} {} {:>3.0}% | CRUISE {:.0}/{:.0}s | 909-KICK {:.0}% | CARVE -{:.0}% | SC {:.0}%{}]",
         snap.bar,
         snap.beat_in_bar,
         snap.master_bpm,
@@ -467,8 +492,14 @@ fn print_hud(snap: &MixerSnapshot, downloader: Option<&RollingDownloaderHandle>)
         snap.transition_progress * 100.0,
         snap.cruise_elapsed_secs,
         snap.cruise_budget_secs,
-        snap.harmonic_pad_level * 100.0,
         snap.techno_bed_level * 100.0,
+        snap.sub_carve_pct * 100.0,
+        snap.sidechain_pct * 100.0,
+        if snap.pre_drop_cut_active {
+            " | PRE-DROP CUT!"
+        } else {
+            ""
+        }
     );
     println!("  BRAIN: {}", snap.transition_reason);
     print_deck_line(&snap.deck_a, snap.active_deck == DeckId::A);

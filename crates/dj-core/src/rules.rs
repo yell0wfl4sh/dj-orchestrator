@@ -1,11 +1,45 @@
 use std::fs;
 use std::path::Path;
 
-/// Configurable DJ style, phrasing, continuity, and surprise rules loaded from `rules.md`.
+/// Controls whether the curator downloads original tracks (to be remixed live by our Smart Kick Engine),
+/// pre-remixed club cuts, or a hybrid mix of both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceMode {
+    Originals,
+    Remixes,
+    Hybrid,
+}
+
+impl SourceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Originals => "originals",
+            Self::Remixes => "remixes",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+/// Configurable DJ style, phrasing, smart-kick remix, continuity, and surprise rules loaded from `rules.md`.
 ///
 /// Designed to be human-editable in Markdown and hot-reloaded while the orchestrator runs live.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DjRules {
+    /// Whether to download clean original songs (remixed live!) vs pre-remixed club tracks.
+    pub source_mode: SourceMode,
+    /// Enable full-time intelligent 909 kick, Berlin sub-rumble, offbeat hats & sidechain ducking.
+    pub smart_kick_engine: bool,
+    /// Overall live techno kick/groove drive over original songs (`0.0..=1.0`).
+    pub live_kick_drive: f32,
+    /// Tuned rolling Berlin techno sub-rumble intensity underneath the 909 kick (`0.0..=0.8`).
+    pub techno_rumble_amount: f32,
+    /// FL-Studio style rhythmic sidechain pump ducking the song gently around each kick (`0.0..=0.65`).
+    pub sidechain_ducking: f32,
+    /// Auto-carve amount on the original song's `<140Hz` sub when our 909 kick is active (`0.0..=0.9`).
+    pub auto_sub_carve: f32,
+    /// Pull kicks 1 bar before a track's Drop for tension so the Drop lands with maximum club weight.
+    pub pre_drop_kick_cut: bool,
+
     /// Normal maximum cruise duration (seconds) before beginning the next overlapping transition.
     pub max_play_secs: f64,
     /// Shorter maximum cruise duration (seconds) for lyrics/vocal-heavy tracks.
@@ -62,6 +96,13 @@ pub struct DjRules {
 impl Default for DjRules {
     fn default() -> Self {
         Self {
+            source_mode: SourceMode::Originals,
+            smart_kick_engine: true,
+            live_kick_drive: 0.72,
+            techno_rumble_amount: 0.42,
+            sidechain_ducking: 0.36,
+            auto_sub_carve: 0.68,
+            pre_drop_kick_cut: true,
             max_play_secs: 78.0,
             lyrics_heavy_max_secs: 46.0,
             vocal_density_threshold: 0.44,
@@ -75,9 +116,9 @@ impl Default for DjRules {
             pre_drop_tease_bars: 12,
             transition_bars: 16,
             fl_loop_beats: 8.0,
-            techno_bed_intensity: 0.42,
+            techno_bed_intensity: 0.65,
             harmonic_drone_glue: 0.22,
-            min_bpm: 124.0,
+            min_bpm: 122.0,
             max_bpm: 142.0,
             weight_harmonic: 0.35,
             weight_chroma_continuity: 0.30,
@@ -152,6 +193,42 @@ impl DjRules {
             }
 
             match key.as_str() {
+                "source_mode" => match val.to_ascii_lowercase().as_str() {
+                    "originals" | "original" | "raw" => rules.source_mode = SourceMode::Originals,
+                    "remixes" | "remix" | "club" => rules.source_mode = SourceMode::Remixes,
+                    "hybrid" | "mixed" | "both" => rules.source_mode = SourceMode::Hybrid,
+                    _ => {}
+                },
+                "smart_kick_engine" => {
+                    if let Some(b) = parse_bool(val) {
+                        rules.smart_kick_engine = b;
+                    }
+                }
+                "live_kick_drive" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        rules.live_kick_drive = v.clamp(0.0, 1.0);
+                    }
+                }
+                "techno_rumble_amount" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        rules.techno_rumble_amount = v.clamp(0.0, 0.85);
+                    }
+                }
+                "sidechain_ducking" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        rules.sidechain_ducking = v.clamp(0.0, 0.65);
+                    }
+                }
+                "auto_sub_carve" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        rules.auto_sub_carve = v.clamp(0.0, 0.92);
+                    }
+                }
+                "pre_drop_kick_cut" => {
+                    if let Some(b) = parse_bool(val) {
+                        rules.pre_drop_kick_cut = b;
+                    }
+                }
                 "max_play_secs" => {
                     if let Ok(v) = val.parse::<f64>() {
                         rules.max_play_secs = v.clamp(20.0, 360.0);

@@ -115,6 +115,28 @@
     color: rgba(245, 242, 255, 0.88);
   }
 
+  .source-pill {
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(184, 255, 44, 0.14);
+    border: 1px solid rgba(184, 255, 44, 0.45);
+    color: var(--acid);
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+  .kick-telemetry {
+    margin-top: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.10em;
+    color: var(--gold);
+  }
+  .kick-telemetry.tension {
+    color: var(--accent);
+    text-shadow: 0 0 14px rgba(232, 56, 255, 0.7);
+  }
   .mood-pill {
     padding: 5px 12px;
     border-radius: 999px;
@@ -736,6 +758,7 @@
         <span id="liveDot" class="live-dot"></span>
         <span class="brand-title">DJ // ORCHESTRATOR</span>
         <button id="moodPill" class="mood-pill" title="Active mood">techno-bollywood</button>
+        <span id="sourcePill" class="source-pill" title="Song source mode from rules.md">ORIGINALS → LIVE REMIX</span>
       </div>
 
       <div class="clock-cluster">
@@ -759,9 +782,9 @@
         <button id="btnMix" class="btn btn-mix zen-hide" title="Trigger Seamless FL + Drop-Synced transition (M)">Mix Now</button>
         <button id="btnSurprise" class="btn btn-surprise zen-hide" title="Trigger Wordplay Vocal-Echo Surprise Pivot (S)">Surprise</button>
         <button id="btnPause" class="btn zen-hide">Pause</button>
-        <label class="bed-control zen-hide" title="909 Techno Percussion Bed intensity during FL breaks">
-          909 BED
-          <input id="bedSlider" type="range" min="0" max="100" value="42" />
+        <label class="bed-control zen-hide" title="Smart Live 909 Kick + Berlin Rumble drive over original tracks (0% = raw original, 75%+ = full techno remix)">
+          KICK DRIVE
+          <input id="bedSlider" type="range" min="0" max="100" value="72" />
         </label>
         <button id="btnZen" class="btn btn-zen" title="Toggle hypnotic Zen mode (Z)">Zen</button>
       </div>
@@ -774,6 +797,7 @@
         <div id="npTitle" class="np-title">Connecting to live booth...</div>
         <div id="npMeta" class="np-meta">Waiting for audio stream</div>
         <div id="brainLine" class="brain-line">Honoring rules.md...</div>
+        <div id="kickTelemetry" class="kick-telemetry">SMART 909 KICK + RUMBLE STANDBY</div>
       </div>
 
       <div class="choreo-ribbon" id="choreoRibbon">
@@ -1008,6 +1032,10 @@
     // Top bar
     document.getElementById('liveDot').classList.toggle('paused', s.paused);
     document.getElementById('moodPill').textContent = s.mood_slug;
+    const srcPill = document.getElementById('sourcePill');
+    srcPill.textContent = s.source_mode === 'originals'
+      ? 'ORIGINALS → LIVE REMIX'
+      : (s.source_mode || 'originals').toUpperCase();
     document.getElementById('bpmVal').textContent = s.master_bpm.toFixed(1);
     document.getElementById('barVal').textContent = `BAR ${String(s.bar).padStart(3, '0')}`;
     for (let i = 1; i <= 4; i++) {
@@ -1025,7 +1053,19 @@
 
     document.getElementById('btnPause').textContent = s.paused ? 'Resume' : 'Pause';
     if (!bedDragging) {
-      document.getElementById('bedSlider').value = Math.round(s.techno_bed_intensity * 100);
+      document.getElementById('bedSlider').value = Math.round((s.live_kick_drive ?? s.techno_bed_intensity) * 100);
+    }
+
+    const kickTel = document.getElementById('kickTelemetry');
+    if (s.pre_drop_cut_active) {
+      kickTel.textContent = 'PRE-DROP TENSION CUT — KICK PULLED FOR DROP IMPACT!';
+      kickTel.classList.add('tension');
+    } else if (s.smart_kick_enabled && s.techno_bed_level > 0.02) {
+      kickTel.textContent = `LIVE 909 KICK + BERLIN RUMBLE ${Math.round(s.techno_bed_level * 100)}% • SUB CARVE -${Math.round((s.sub_carve_pct || 0) * 100)}% • FL SIDECHAIN ${Math.round((s.sidechain_pct || 0) * 100)}%`;
+      kickTel.classList.remove('tension');
+    } else {
+      kickTel.textContent = 'RAW ORIGINAL AUDIO (drag KICK DRIVE up to inject live 909 kicks)';
+      kickTel.classList.remove('tension');
     }
 
     // Center now-playing hero

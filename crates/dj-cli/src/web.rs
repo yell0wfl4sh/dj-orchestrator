@@ -17,6 +17,7 @@ pub struct BoothControl {
     pub engine: Arc<Mutex<AutoDjEngine>>,
     pub mood_slug: String,
     pub mood_description: String,
+    pub source_mode: String,
     pub rules_summary: String,
     pub lookahead: usize,
     pub local_mode: bool,
@@ -93,10 +94,16 @@ struct UiStatePayload {
     cruise_budget_secs: f64,
     techno_bed_level: f32,
     techno_bed_intensity: f32,
+    smart_kick_enabled: bool,
+    live_kick_drive: f32,
+    sub_carve_pct: f32,
+    sidechain_pct: f32,
+    pre_drop_cut_active: bool,
     harmonic_pad_level: f32,
     tracks_played: usize,
     mood_slug: String,
     mood_description: String,
+    source_mode: String,
     rules_summary: String,
     lookahead: usize,
     local_mode: bool,
@@ -319,30 +326,40 @@ fn serialize_state(booth: &Arc<Mutex<BoothControl>>) -> String {
 }
 
 fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
-    let (engine_arc, mood_slug, mood_description, rules_summary, lookahead, local_mode, prefetch) =
-        match booth.lock() {
-            Ok(ctx) => (
+    let (
+        engine_arc,
+        mood_slug,
+        mood_description,
+        source_mode,
+        rules_summary,
+        lookahead,
+        local_mode,
+        prefetch,
+    ) = match booth.lock() {
+        Ok(ctx) => (
+            Arc::clone(&ctx.engine),
+            ctx.mood_slug.clone(),
+            ctx.mood_description.clone(),
+            ctx.source_mode.clone(),
+            ctx.rules_summary.clone(),
+            ctx.lookahead,
+            ctx.local_mode,
+            ctx.prefetch.clone(),
+        ),
+        Err(poisoned) => {
+            let ctx = poisoned.into_inner();
+            (
                 Arc::clone(&ctx.engine),
                 ctx.mood_slug.clone(),
                 ctx.mood_description.clone(),
+                ctx.source_mode.clone(),
                 ctx.rules_summary.clone(),
                 ctx.lookahead,
                 ctx.local_mode,
                 ctx.prefetch.clone(),
-            ),
-            Err(poisoned) => {
-                let ctx = poisoned.into_inner();
-                (
-                    Arc::clone(&ctx.engine),
-                    ctx.mood_slug.clone(),
-                    ctx.mood_description.clone(),
-                    ctx.rules_summary.clone(),
-                    ctx.lookahead,
-                    ctx.local_mode,
-                    ctx.prefetch.clone(),
-                )
-            }
-        };
+            )
+        }
+    };
 
     let snap: MixerSnapshot = match engine_arc.lock() {
         Ok(eng) => eng.snapshot(),
@@ -384,10 +401,16 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
         cruise_budget_secs: snap.cruise_budget_secs,
         techno_bed_level: snap.techno_bed_level,
         techno_bed_intensity: snap.techno_bed_intensity,
+        smart_kick_enabled: snap.smart_kick_enabled,
+        live_kick_drive: snap.live_kick_drive,
+        sub_carve_pct: snap.sub_carve_pct,
+        sidechain_pct: snap.sidechain_pct,
+        pre_drop_cut_active: snap.pre_drop_cut_active,
         harmonic_pad_level: snap.harmonic_pad_level,
         tracks_played: snap.tracks_played,
         mood_slug,
         mood_description,
+        source_mode,
         rules_summary,
         lookahead,
         local_mode,

@@ -163,6 +163,19 @@ impl AudioDeck {
         self.playhead / f64::from(ENGINE_SAMPLE_RATE)
     }
 
+    /// Returns `(beat_phase_0_to_1, beat_in_bar_0_to_3)` directly from the loaded track's analyzed
+    /// beat grid so live 909 kicks and sidechain pumping stay sample-locked to the song!
+    pub fn grid_beat_position(&self) -> Option<(f64, u8)> {
+        let track = self.track.as_ref()?;
+        let sr = f64::from(ENGINE_SAMPLE_RATE);
+        let beat_samples = sr * 60.0 / f64::from(track.analysis.bpm.max(60.0));
+        let first_beat = track.analysis.first_beat_secs * sr;
+        let beats = (self.playhead - first_beat) / beat_samples;
+        let phase = beats.rem_euclid(1.0);
+        let beat_in_bar = (beats.floor().rem_euclid(4.0)) as u8;
+        Some((phase, beat_in_bar))
+    }
+
     pub fn remaining_secs(&self) -> f64 {
         let Some(track) = &self.track else {
             return 0.0;
