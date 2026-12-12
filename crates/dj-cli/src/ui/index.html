@@ -271,6 +271,13 @@
     color: #ff7fa0;
     border: 1px solid rgba(255, 59, 107, 0.45);
   }
+  .tag-chorus {
+    background: rgba(0, 240, 255, 0.20);
+    color: #7df6ff;
+    border: 1px solid rgba(0, 240, 255, 0.60);
+    box-shadow: 0 0 12px rgba(0, 240, 255, 0.28);
+  }
+  .cue-loop { background: #00f0ff; box-shadow: 0 0 8px #00f0ff; }
   .brain-line {
     margin-top: 6px;
     font-size: 11px;
@@ -784,7 +791,8 @@
           <div class="deck-id-group">
             <span class="deck-badge">DECK A</span>
             <span id="aOnAir" class="tag tag-onair" style="display:none;">ON AIR</span>
-            <span id="aLoop" class="tag tag-loop" style="display:none;">FL LOOP</span>
+            <span id="aChorus" class="tag tag-chorus" style="display:none;">CHORUS</span>
+            <span id="aLoop" class="tag tag-loop" style="display:none;">TUNE LOOP</span>
             <span id="aLyrics" class="tag tag-lyrics" style="display:none;">LYRICS-HEAVY</span>
             <span id="aKey" class="tag tag-key">--</span>
           </div>
@@ -797,6 +805,7 @@
         <div class="progress-wrap">
           <div id="aProg" class="progress-fill"></div>
           <div id="aDropMark" class="cue-mark cue-drop" style="display:none;" title="Drop cue"></div>
+          <div id="aLoopMark" class="cue-mark cue-loop" style="display:none;" title="Clean instrumental tune loop"></div>
           <div id="aMixMark" class="cue-mark cue-mixout" style="display:none;" title="MixOut cue"></div>
         </div>
         <div class="dsp-row zen-hide">
@@ -813,7 +822,8 @@
           <div class="deck-id-group">
             <span class="deck-badge">DECK B</span>
             <span id="bOnAir" class="tag tag-onair" style="display:none;">ON AIR</span>
-            <span id="bLoop" class="tag tag-loop" style="display:none;">FL LOOP</span>
+            <span id="bChorus" class="tag tag-chorus" style="display:none;">CHORUS</span>
+            <span id="bLoop" class="tag tag-loop" style="display:none;">TUNE LOOP</span>
             <span id="bLyrics" class="tag tag-lyrics" style="display:none;">LYRICS-HEAVY</span>
             <span id="bKey" class="tag tag-key">--</span>
           </div>
@@ -826,6 +836,7 @@
         <div class="progress-wrap">
           <div id="bProg" class="progress-fill"></div>
           <div id="bDropMark" class="cue-mark cue-drop" style="display:none;" title="Drop cue"></div>
+          <div id="bLoopMark" class="cue-mark cue-loop" style="display:none;" title="Clean instrumental tune loop"></div>
           <div id="bMixMark" class="cue-mark cue-mixout" style="display:none;" title="MixOut cue"></div>
         </div>
         <div class="dsp-row zen-hide">
@@ -921,11 +932,13 @@
     card.classList.toggle('dim', !deck.playing);
 
     document.getElementById(`${prefix}OnAir`).style.display = isMaster ? 'inline-block' : 'none';
+    const chorusEl = document.getElementById(`${prefix}Chorus`);
+    chorusEl.style.display = deck.playing && deck.in_chorus ? 'inline-block' : 'none';
     document.getElementById(`${prefix}Loop`).style.display = deck.looping ? 'inline-block' : 'none';
     const lyrEl = document.getElementById(`${prefix}Lyrics`);
     lyrEl.style.display = deck.lyrics_heavy ? 'inline-block' : 'none';
     if (deck.lyrics_heavy) {
-      lyrEl.textContent = `VOCAL ${Math.round(deck.vocal_density * 100)}%`;
+      lyrEl.textContent = deck.vocal_active ? `SINGING ${Math.round(deck.vocal_density * 100)}%` : `VOCAL ${Math.round(deck.vocal_density * 100)}%`;
     }
     const keyEl = document.getElementById(`${prefix}Key`);
     keyEl.textContent = deck.key || '--';
@@ -945,6 +958,13 @@
       dropMark.style.left = `${Math.min(99, (deck.drop_secs / deck.duration_secs) * 100)}%`;
     } else {
       dropMark.style.display = 'none';
+    }
+    const loopMark = document.getElementById(`${prefix}LoopMark`);
+    if (deck.clean_loop_secs != null && deck.duration_secs > 0) {
+      loopMark.style.display = 'block';
+      loopMark.style.left = `${Math.min(99, (deck.clean_loop_secs / deck.duration_secs) * 100)}%`;
+    } else {
+      loopMark.style.display = 'none';
     }
     const mixMark = document.getElementById(`${prefix}MixMark`);
     if (deck.mix_out_secs != null && deck.duration_secs > 0) {

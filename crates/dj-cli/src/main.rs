@@ -122,16 +122,20 @@ fn format_rules_summary(path: &Path, r: &DjRules) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or("rules.md");
     format!(
-        "{name} · max {:.0}s / lyrics {:.0}s · drop-sync {} · pad {:.0}% · wordplay {:.0}%",
+        "{name} · max {:.0}s/lyr {:.0}s · chorus-hold {} · no-word-cut {} · clean-loop {}",
         r.max_play_secs,
         r.lyrics_heavy_max_secs,
-        if r.align_incoming_drop_to_bass_swap {
+        if r.let_chorus_complete { "ON" } else { "OFF" },
+        if r.avoid_switching_on_words {
             "ON"
         } else {
             "OFF"
         },
-        r.harmonic_drone_glue * 100.0,
-        r.wordplay_surprise_chance * 100.0
+        if r.loop_clean_instrumental_tune {
+            "ON"
+        } else {
+            "OFF"
+        }
     )
 }
 
@@ -684,9 +688,10 @@ fn run_analyze(args: &[String]) {
                 loaded.analysis.rms_db, loaded.analysis.auto_gain
             );
             println!(
-                "Structure:     PickIn @{:.1}s -> Drop @{:.1}s -> MixOut @{:.1}s",
+                "Structure:     PickIn @{:.1}s -> Drop @{:.1}s -> CleanTuneLoop @{:.1}s -> MixOut @{:.1}s",
                 loaded.analysis.pick_in_secs,
                 loaded.analysis.drop_secs,
+                loaded.analysis.clean_loop_secs,
                 loaded.analysis.mix_out_secs
             );
         }

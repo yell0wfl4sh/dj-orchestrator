@@ -26,10 +26,43 @@ pub struct TrackAnalysis {
     pub drop_secs: f64,
     /// Bar-aligned golden exit point after the main hook/drop.
     pub mix_out_secs: f64,
+    /// Bar-aligned start of the cleanest instrumental tune/groove section for vocal-free FL looping.
+    pub clean_loop_secs: f64,
+    /// Normalized per-bar vocal intensity (`0.0..=1.0`) starting at `first_beat_secs`.
+    pub bar_vocal_level: Vec<f32>,
+    /// Per-bar chorus block mask (true while a chorus is actively playing — never cut mid-chorus!).
+    pub bar_is_chorus: Vec<bool>,
     pub cues: Vec<CuePoint>,
 }
 
 impl TrackAnalysis {
+    pub fn bar_index_at(&self, pos_secs: f64) -> usize {
+        let bar_secs = (60.0 / f64::from(self.bpm.max(60.0))) * 4.0;
+        ((pos_secs - self.first_beat_secs) / bar_secs)
+            .floor()
+            .max(0.0) as usize
+    }
+
+    /// Returns `true` if `pos_secs` falls inside an active high-energy vocal chorus block.
+    pub fn is_in_chorus(&self, pos_secs: f64) -> bool {
+        let idx = self.bar_index_at(pos_secs);
+        self.bar_is_chorus.get(idx).copied().unwrap_or(false)
+    }
+
+    /// Returns `true` if words/vocals are actively singing at `pos_secs` (avoid switching on words!).
+    pub fn is_vocal_active(&self, pos_secs: f64) -> bool {
+        let idx = self.bar_index_at(pos_secs);
+        let level = self.bar_vocal_level.get(idx).copied().unwrap_or(0.0);
+        level >= 0.52
+    }
+
+    /// Returns `true` if `pos_secs` is a clean, mostly instrumental groove bar safe to loop directly.
+    pub fn is_clean_instrumental_bar(&self, pos_secs: f64) -> bool {
+        let idx = self.bar_index_at(pos_secs);
+        let level = self.bar_vocal_level.get(idx).copied().unwrap_or(0.5);
+        level < 0.45
+    }
+
     pub fn into_metadata(
         &self,
         id: impl Into<String>,
@@ -104,6 +137,9 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
             pick_in_secs: 0.0,
             drop_secs: 0.0,
             mix_out_secs: 0.0,
+            clean_loop_secs: 0.0,
+            bar_vocal_level: Vec::new(),
+            bar_is_chorus: Vec::new(),
             cues: Vec::new(),
         };
     }
@@ -171,7 +207,7 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
     let first_beat_secs = estimate_first_beat(&onset, env_rate, bpm);
     let (key, chroma) = estimate_key_and_chroma(buffer);
 
-    let (pick_in_secs, drop_secs, mix_out_secs, cues) = detect_structural_cues(
+    let structure = detect_structural_cues(
         &kick_env,
         &full_env,
         &vocal_env,
@@ -202,10 +238,13 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
         energy,
         rms_db,
         auto_gain,
-        pick_in_secs,
-        drop_secs,
-        mix_out_secs,
-        cues,
+        pick_in_secs: structure.pick_in_secs,
+        drop_secs: structure.drop_secs,
+        mix_out_secs: structure.mix_out_secs,
+        clean_loop_secs: structure.clean_loop_secs,
+        bar_vocal_level: structure.bar_vocal_level,
+        bar_is_chorus: structure.bar_is_chorus,
+        cues: structure.cues,
     }
 }
 
@@ -451,32 +490,45 @@ fn pearson_rotated(chroma: &[f64; 12], profile: &[f64; 12], root: usize) -> f64 
     }
 }
 
-/// Finds high-impact structural cues (`PickIn`, `Drop`, `MixOut`) snapped to 4-bar phrases.
-///
-/// - **Drop**: First major phrase boundary with the sharpest jump in kick + full energy
-///   in the opening 55% of the track (the heavy drop that carries club weight!).
-/// - **PickIn**: 8 bars ahead of `Drop` (or first punchy rhythmic entry bar) so slow/empty
-///   Bollywood intros are skipped cleanly.
-/// - **MixOut**: 16–24 bars after `Drop` (tighter for lyrics-heavy tracks so vocals never drag).
+struct TrackStructure {
+    pick_in_secs: f64,
+    drop_secs: f64,
+    mix_out_secs: f64,
+    clean_loop_secs: f64,
+    bar_vocal_level: Vec<f32>,
+    bar_is_chorus: Vec<bool>,
+    cues: Vec<CuePoint>,
+}
+
+/// Reads the track's bar-by-bar musical structure to locate:
+/// - **Drop**: Heaviest kick + full-band energy impact bar.
+/// - **PickIn**: Pre-drop groove bar skipping slow/empty intros.
+/// - **Chorus blocks (`bar_is_chorus`)**: High-energy sustained vocal phrases (NEVER cut mid-chorus!).
+/// - **Clean Instrumental Tune Loop (`clean_loop_secs`)**: Cleanest 2-bar rhythmic/melodic riff
+///   with lowest vocal bleed for FL-style looping without chopping words.
+/// - **MixOut**: Golden post-chorus exit phrase boundary!
 #[allow(clippy::too_many_arguments)]
 fn detect_structural_cues(
     kick_env: &[f32],
     full_env: &[f32],
-    _vocal_env: &[f32],
+    vocal_env: &[f32],
     env_rate: f32,
     bpm: f32,
     first_beat_secs: f64,
     duration_secs: f64,
     vocal_density: f32,
-) -> (f64, f64, f64, Vec<CuePoint>) {
+) -> TrackStructure {
     if full_env.is_empty() || duration_secs < 12.0 {
         let cues = vec![CuePoint::new("Intro", CueKind::Intro, first_beat_secs)];
-        return (
-            first_beat_secs,
-            first_beat_secs,
-            (duration_secs * 0.65).max(0.0),
+        return TrackStructure {
+            pick_in_secs: first_beat_secs,
+            drop_secs: first_beat_secs,
+            mix_out_secs: (duration_secs * 0.65).max(0.0),
+            clean_loop_secs: first_beat_secs,
+            bar_vocal_level: Vec::new(),
+            bar_is_chorus: Vec::new(),
             cues,
-        );
+        };
     }
 
     let beat_secs = 60.0 / f64::from(bpm.max(60.0));
@@ -484,14 +536,17 @@ fn detect_structural_cues(
     let bar_env_len = (bar_secs * f64::from(env_rate)).round().max(4.0) as usize;
     let first_bar_idx = (first_beat_secs * f64::from(env_rate)).round() as usize;
 
-    // Build per-bar kick & full-band energy profile.
+    // Build per-bar kick, vocal, and full-band energy profile.
     let mut bar_kick = Vec::new();
+    let mut bar_vocal = Vec::new();
     let mut bar_full = Vec::new();
     let mut idx = first_bar_idx;
     while idx + bar_env_len <= full_env.len() {
         let k_avg = kick_env[idx..idx + bar_env_len].iter().sum::<f32>() / bar_env_len as f32;
+        let v_avg = vocal_env[idx..idx + bar_env_len].iter().sum::<f32>() / bar_env_len as f32;
         let f_avg = full_env[idx..idx + bar_env_len].iter().sum::<f32>() / bar_env_len as f32;
         bar_kick.push(k_avg);
+        bar_vocal.push(v_avg);
         bar_full.push(f_avg);
         idx += bar_env_len;
     }
@@ -504,14 +559,57 @@ fn detect_structural_cues(
             CuePoint::new("Drop", CueKind::Drop, first_beat_secs),
             CuePoint::new("MixOut", CueKind::MixOut, mix_out),
         ];
-        return (first_beat_secs, first_beat_secs, mix_out, cues);
+        return TrackStructure {
+            pick_in_secs: first_beat_secs,
+            drop_secs: first_beat_secs,
+            mix_out_secs: mix_out,
+            clean_loop_secs: first_beat_secs,
+            bar_vocal_level: vec![0.4; num_bars],
+            bar_is_chorus: vec![false; num_bars],
+            cues,
+        };
     }
 
     let max_kick = bar_kick.iter().copied().fold(0.0_f32, f32::max).max(1e-5);
+    let max_vocal = bar_vocal.iter().copied().fold(0.0_f32, f32::max).max(1e-5);
     let max_full = bar_full.iter().copied().fold(0.0_f32, f32::max).max(1e-5);
 
-    // Search the first 55% of bars for the heaviest DROP impact:
-    // combines high 4-bar sustained kick weight + sharp energy surge over the preceding 4 bars!
+    // Normalized per-bar vocal intensity (combining relative vocal loudness + vocal-to-kick prominence)
+    let mut bar_vocal_level = Vec::with_capacity(num_bars);
+    for b in 0..num_bars {
+        let v_rel = (bar_vocal[b] / max_vocal).clamp(0.0, 1.0);
+        let v_dom = (bar_vocal[b] / (bar_vocal[b] + bar_kick[b] * 0.9 + 1e-5)).clamp(0.0, 1.0);
+        bar_vocal_level.push((v_rel * 0.65 + v_dom * 0.35).clamp(0.0, 1.0));
+    }
+
+    // Detect unbroken Chorus blocks in 4-bar phrases:
+    // A 4-bar phrase is a Chorus if it combines high full-band club energy + sustained vocal singing.
+    let mut bar_is_chorus = vec![false; num_bars];
+    let mut p_start = 0usize;
+    while p_start < num_bars {
+        let p_end = (p_start + 4).min(num_bars);
+        let len = (p_end - p_start) as f32;
+        let avg_full = bar_full[p_start..p_end].iter().sum::<f32>() / len / max_full;
+        let avg_voc = bar_vocal_level[p_start..p_end].iter().sum::<f32>() / len;
+        let is_chorus_phrase = avg_full >= 0.64 && avg_voc >= 0.56;
+        if is_chorus_phrase {
+            for slot in &mut bar_is_chorus[p_start..p_end] {
+                *slot = true;
+            }
+        }
+        p_start += 4;
+    }
+
+    // Bridge single 4-bar dips inside a long chorus so we never cut a 16-bar chorus early.
+    if num_bars >= 12 {
+        for b in 4..(num_bars - 4) {
+            if !bar_is_chorus[b] && bar_is_chorus[b - 4] && bar_is_chorus[b + 4] {
+                bar_is_chorus[b] = true;
+            }
+        }
+    }
+
+    // Search the first 55% of bars for the heaviest DROP impact.
     let search_limit = ((num_bars as f32 * 0.55) as usize).clamp(4, num_bars.saturating_sub(4));
     let mut best_drop_bar = 0usize;
     let mut best_drop_score = -1.0_f32;
@@ -531,7 +629,6 @@ fn detect_structural_cues(
         };
 
         let surge = (after_k - before_k).max(0.0);
-        // Prefer strong kick weight + sharp drop impact + 4-bar phrase alignment
         let phrase_bonus = if b.is_multiple_of(4) { 1.12 } else { 1.0 };
         let score = (after_k * 0.55 + after_f * 0.25 + surge * 0.70) * phrase_bonus;
         if score > best_drop_score {
@@ -540,27 +637,56 @@ fn detect_structural_cues(
         }
     }
 
-    // PickIn: 8 bars before the main Drop (or first bar where kick/groove wakes up above 22% peak),
-    // skipping quiet movie dialogue / slow non-rhythmic intros!
+    // Find the CLEANEST 2-BAR INSTRUMENTAL TUNE / GROOVE LOOP in the track!
+    // Prioritizes strong kick + full melodic groove WITH LOWEST vocal bleed so FL loops sound
+    // like a studio instrumental riff instead of repeating someone's chopped lyrics!
+    let mut best_loop_bar = best_drop_bar;
+    let mut best_loop_score = -1.0_f32;
+    let loop_limit = num_bars.saturating_sub(2);
+    for b in 0..loop_limit {
+        let k = (bar_kick[b] + bar_kick[b + 1]) * 0.5 / max_kick;
+        let f = (bar_full[b] + bar_full[b + 1]) * 0.5 / max_full;
+        let v = (bar_vocal_level[b] + bar_vocal_level[b + 1]) * 0.5;
+        if k < 0.35 || f < 0.35 {
+            continue;
+        }
+        let non_chorus_bonus = if !bar_is_chorus[b] && !bar_is_chorus[b + 1] {
+            1.18
+        } else {
+            0.80
+        };
+        let score = (k * 0.45 + f * 0.25 + (1.0 - v) * 0.85) * non_chorus_bonus;
+        if score > best_loop_score {
+            best_loop_score = score;
+            best_loop_bar = b;
+        }
+    }
+
+    // PickIn: 8 bars before the main Drop (skipping slow/silent intros).
     let first_groove_bar = (0..=best_drop_bar)
         .find(|&b| bar_kick[b] > max_kick * 0.28 || bar_full[b] > max_full * 0.30)
         .unwrap_or(0);
     let pre_drop_bar = best_drop_bar.saturating_sub(8);
     let pick_bar = pre_drop_bar.max(first_groove_bar).min(best_drop_bar);
 
-    // MixOut: Ride the Drop & primary chorus, then exit cleanly!
-    // Lyrics-heavy tracks hold ~16-20 bars post-drop; pure instrumental/techno holds ~28-36 bars.
+    // MixOut: Find the first clean post-chorus bar after riding the Drop!
     let hold_bars: usize = if vocal_density >= 0.50 {
-        18
+        16
     } else if vocal_density >= 0.40 {
-        24
+        22
     } else {
-        32
+        30
     };
-    let mix_out_bar = (best_drop_bar + hold_bars)
+    let mut mix_out_bar = (best_drop_bar + hold_bars)
         .min(num_bars.saturating_sub(12))
         .max(pick_bar + 8)
         .min(num_bars.saturating_sub(1));
+
+    // If MixOut lands in the middle of a chorus, advance it cleanly to the end of that chorus!
+    let chorus_search_cap = (mix_out_bar + 16).min(num_bars.saturating_sub(4));
+    while mix_out_bar < chorus_search_cap && bar_is_chorus[mix_out_bar] {
+        mix_out_bar += 1;
+    }
 
     let bar_to_secs = |b: usize| -> f64 {
         (first_beat_secs + b as f64 * bar_secs).clamp(0.0, (duration_secs - 1.0).max(0.0))
@@ -569,14 +695,24 @@ fn detect_structural_cues(
     let pick_in_secs = bar_to_secs(pick_bar);
     let drop_secs = bar_to_secs(best_drop_bar);
     let mix_out_secs = bar_to_secs(mix_out_bar);
+    let clean_loop_secs = bar_to_secs(best_loop_bar);
 
     let cues = vec![
         CuePoint::new("PickIn", CueKind::Intro, pick_in_secs),
         CuePoint::new("Drop", CueKind::Drop, drop_secs),
+        CuePoint::new("CleanLoop", CueKind::HotCue(1), clean_loop_secs),
         CuePoint::new("MixOut", CueKind::MixOut, mix_out_secs),
     ];
 
-    (pick_in_secs, drop_secs, mix_out_secs, cues)
+    TrackStructure {
+        pick_in_secs,
+        drop_secs,
+        mix_out_secs,
+        clean_loop_secs,
+        bar_vocal_level,
+        bar_is_chorus,
+        cues,
+    }
 }
 
 #[cfg(test)]

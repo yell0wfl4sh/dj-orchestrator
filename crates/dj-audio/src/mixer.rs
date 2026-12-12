@@ -184,10 +184,13 @@ pub struct DeckSnapshot {
     pub key: Option<CamelotKey>,
     pub vocal_density: f32,
     pub lyrics_heavy: bool,
+    pub in_chorus: bool,
+    pub vocal_active: bool,
     pub position_secs: f64,
     pub duration_secs: f64,
     pub pick_in_secs: Option<f64>,
     pub drop_secs: Option<f64>,
+    pub clean_loop_secs: Option<f64>,
     pub mix_out_secs: Option<f64>,
     pub playing: bool,
     pub looping: bool,
@@ -619,24 +622,55 @@ impl AutoDjEngine {
         let mix_out = current_track.mix_out_secs();
         let current_key = current_track.analysis.key;
         let current_vocal = current_track.analysis.vocal_density;
+        let in_chorus = current_track.analysis.is_in_chorus(pos);
+        let vocal_active = current_track.analysis.is_vocal_active(pos);
 
         let played_beats = (self.total_beats - self.current_track_started_beat).max(0.0);
         let played_secs = played_beats * (60.0 / f64::from(self.master_bpm.max(60.0)));
 
-        // Honor rules.md: NEVER drag out a full 5-minute song!
-        // Switch at whichever comes first: golden cruise budget (tighter when lyrics-heavy!),
-        // structural MixOut cue, or near end of track.
+        // Honor rules.md: NEVER drag out a full 5-minute song,
+        // BUT NEVER switch mid-chorus or mid-word (unless intentionally executing WordplaySurprise)!
         let hit_budget = played_secs >= budget_secs;
         let hit_structural_exit = pos >= mix_out && played_secs >= 20.0;
+        let must_exit_now = remaining <= transition_secs + 3.0 || is_finished;
         let manual_kind = self.force_mix_now.take();
 
-        let should_mix = manual_kind.is_some()
-            || hit_budget
-            || hit_structural_exit
-            || remaining <= transition_secs + 2.0
-            || is_finished;
-        if !should_mix {
+        let wants_mix = manual_kind.is_some() || hit_budget || hit_structural_exit || must_exit_now;
+        if !wants_mix {
             return;
+        }
+
+        let upcoming_kind = manual_kind.unwrap_or_else(|| {
+            self.queue
+                .front()
+                .map(|q| q.kind)
+                .unwrap_or(TransitionKind::SeamlessThread)
+        });
+
+        // Chorus Completion & No-Word-Cut Guard (applies to automatic Seamless transitions!)
+        if manual_kind.is_none()
+            && !must_exit_now
+            && upcoming_kind != TransitionKind::WordplaySurprise
+        {
+            if self.rules.let_chorus_complete
+                && in_chorus
+                && played_secs < budget_secs + self.rules.chorus_hold_max_secs
+            {
+                self.last_reason =
+                    "Chorus on air — holding 100% volume until chorus completes cleanly"
+                        .to_string();
+                return;
+            }
+
+            if self.rules.avoid_switching_on_words
+                && vocal_active
+                && played_secs < budget_secs + self.rules.vocal_hold_max_secs
+            {
+                self.last_reason =
+                    "Vocals active — waiting for clean instrumental tune gap (no word cuts)"
+                        .to_string();
+                return;
+            }
         }
 
         let Some(planned) = self.queue.pop_front() else {
@@ -814,18 +848,34 @@ impl AutoDjEngine {
             let t = (p - 0.375) / 0.25;
 
             if !tr.fl_loop_engaged {
+                // Read the music and loop the clean instrumental tune/beat bar — NEVER chop vocals!
+                let clean_anchor = if self.rules.loop_clean_instrumental_tune {
+                    let deck = self.deck_ref(tr.from_deck);
+                    let pos = deck.position_secs();
+                    deck.track().and_then(|t| {
+                        if t.analysis.is_clean_instrumental_bar(pos) {
+                            None // current bar is already a clean instrumental groove!
+                        } else {
+                            Some(t.analysis.clean_loop_secs)
+                        }
+                    })
+                } else {
+                    None
+                };
                 self.deck_mut(tr.from_deck)
-                    .engage_fl_beat_loop(fl_beats, 0.35);
+                    .engage_fl_tune_loop(clean_anchor, fl_beats, 0.25);
                 tr.fl_loop_engaged = true;
             }
 
             let out_deck = self.deck_mut(tr.from_deck);
-            out_deck.set_loop_kick_isolation(0.35 + 0.45 * t);
+            // Keep outgoing volume steady at 100% through the tune loop — never awkwardly duck!
+            out_deck.set_fader(1.0);
+            out_deck.set_loop_kick_isolation(0.25 + 0.40 * t);
             out_deck.set_bands(BandGains {
                 sub: 1.0,
-                low_mid: 0.85 - 0.25 * t,
-                mid: 0.55 - 0.42 * t, // strongly carve outgoing vocals so lyrics NEVER clash!
-                high: 0.80 - 0.25 * t,
+                low_mid: 0.90 - 0.20 * t,
+                mid: 0.78 - 0.38 * t, // clean instrumental tune stays musical underneath!
+                high: 0.85 - 0.20 * t,
             });
             out_deck.set_delay(0.15 + 0.20 * t, 0.48, master_bpm);
 
@@ -1026,23 +1076,29 @@ fn smoothstep(t: f32) -> f32 {
 
 fn snapshot_deck(deck: &AudioDeck, rules: &DjRules) -> DeckSnapshot {
     match deck.track() {
-        Some(t) => DeckSnapshot {
-            id: deck.id,
-            title: Some(t.metadata.title.clone()),
-            bpm: Some(t.analysis.bpm),
-            key: Some(t.analysis.key),
-            vocal_density: t.analysis.vocal_density,
-            lyrics_heavy: t.analysis.vocal_density >= rules.vocal_density_threshold,
-            position_secs: deck.position_secs(),
-            duration_secs: t.buffer.duration_secs(),
-            pick_in_secs: Some(t.analysis.pick_in_secs),
-            drop_secs: Some(t.analysis.drop_secs),
-            mix_out_secs: Some(t.analysis.mix_out_secs),
-            playing: deck.is_playing(),
-            looping: deck.is_looping(),
-            bands: deck.bands(),
-            filter_knob: deck.filter_knob(),
-        },
+        Some(t) => {
+            let pos = deck.position_secs();
+            DeckSnapshot {
+                id: deck.id,
+                title: Some(t.metadata.title.clone()),
+                bpm: Some(t.analysis.bpm),
+                key: Some(t.analysis.key),
+                vocal_density: t.analysis.vocal_density,
+                lyrics_heavy: t.analysis.vocal_density >= rules.vocal_density_threshold,
+                in_chorus: t.analysis.is_in_chorus(pos),
+                vocal_active: t.analysis.is_vocal_active(pos),
+                position_secs: pos,
+                duration_secs: t.buffer.duration_secs(),
+                pick_in_secs: Some(t.analysis.pick_in_secs),
+                drop_secs: Some(t.analysis.drop_secs),
+                clean_loop_secs: Some(t.analysis.clean_loop_secs),
+                mix_out_secs: Some(t.analysis.mix_out_secs),
+                playing: deck.is_playing(),
+                looping: deck.is_looping(),
+                bands: deck.bands(),
+                filter_knob: deck.filter_knob(),
+            }
+        }
         None => DeckSnapshot {
             id: deck.id,
             title: None,
@@ -1050,10 +1106,13 @@ fn snapshot_deck(deck: &AudioDeck, rules: &DjRules) -> DeckSnapshot {
             key: None,
             vocal_density: 0.0,
             lyrics_heavy: false,
+            in_chorus: false,
+            vocal_active: false,
             position_secs: 0.0,
             duration_secs: 0.0,
             pick_in_secs: None,
             drop_secs: None,
+            clean_loop_secs: None,
             mix_out_secs: None,
             playing: false,
             looping: false,
@@ -1164,5 +1223,76 @@ mod tests {
         }
         assert!(saw_vocal_echo, "should enter WordplayVocalEcho phase");
         assert_eq!(engine.tracks_played(), 2);
+    }
+
+    #[test]
+    fn holds_full_volume_until_active_chorus_finishes() {
+        let rules = DjRules {
+            let_chorus_complete: true,
+            chorus_hold_max_secs: 24.0,
+            skip_slow_intros: false,
+            ..Default::default()
+        };
+
+        let mut engine = AutoDjEngine::with_rules(MixStyleConfig::kiki_desi_techno(), rules);
+        engine.set_max_track_play_secs(Some(2.0));
+
+        // Track 1: 45s long; bars 0..4 are actively inside a Chorus, bars 4.. are instrumental!
+        let buf1 = synth_kiki_desi_track(128.0, 220.0, 45.0, 1);
+        let mut a1 = analyze_buffer(&buf1);
+        a1.first_beat_secs = 0.0;
+        a1.pick_in_secs = 0.0;
+        a1.bar_is_chorus = vec![false; 30];
+        a1.bar_vocal_level = vec![0.2; 30];
+        for b in 0..4 {
+            a1.bar_is_chorus[b] = true;
+            a1.bar_vocal_level[b] = 0.85;
+        }
+        let m1 = a1.into_metadata(
+            "t1",
+            "Chorus Hold Test",
+            "DJ",
+            "synth://1",
+            buf1.duration_secs(),
+        );
+        engine.enqueue_track(LoadedTrack {
+            metadata: m1,
+            analysis: a1,
+            buffer: Arc::new(buf1),
+        });
+
+        let buf2 = synth_kiki_desi_track(128.0, 261.63, 45.0, 2);
+        let a2 = analyze_buffer(&buf2);
+        let m2 = a2.into_metadata("t2", "Next Groove", "DJ", "synth://2", buf2.duration_secs());
+        engine.enqueue_track(LoadedTrack {
+            metadata: m2,
+            analysis: a2,
+            buffer: Arc::new(buf2),
+        });
+
+        // Render 4 seconds (~2.1 bars at 128 BPM — still inside chorus bars 0..4!)
+        let mut block = vec![[0.0_f32; 2]; 2048];
+        for _ in 0..86 {
+            engine.process_block(&mut block);
+        }
+        let mid_chorus = engine.snapshot();
+        assert_eq!(
+            mid_chorus.phase,
+            TransitionPhase::Cruising,
+            "must NOT start switching while chorus is active!"
+        );
+        assert!(mid_chorus.deck_a.in_chorus);
+        assert!(mid_chorus.transition_reason.contains("Chorus"));
+
+        // Render another 7 seconds (past bar 4 -> chorus finished -> seamless switch begins cleanly!)
+        for _ in 0..160 {
+            engine.process_block(&mut block);
+        }
+        let post_chorus = engine.snapshot();
+        assert_ne!(
+            post_chorus.phase,
+            TransitionPhase::Cruising,
+            "should smoothly start mixing right after the chorus completes!"
+        );
     }
 }

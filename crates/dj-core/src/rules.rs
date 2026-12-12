@@ -13,6 +13,17 @@ pub struct DjRules {
     /// Vocal density threshold (`0.0..=1.0`) above which a track switches early.
     pub vocal_density_threshold: f32,
 
+    /// Never lower volume or switch mid-chorus — let an active chorus finish cleanly!
+    pub let_chorus_complete: bool,
+    /// Max extra seconds to hold while an active chorus completes.
+    pub chorus_hold_max_secs: f64,
+    /// Avoid starting a seamless switch while lyrics/words are actively singing.
+    pub avoid_switching_on_words: bool,
+    /// Max extra seconds to wait for a clean instrumental breath after a chorus.
+    pub vocal_hold_max_secs: f64,
+    /// Loop the track's cleanest instrumental tune/groove bar instead of chopping vocals.
+    pub loop_clean_instrumental_tune: bool,
+
     /// Skip silent or slow vocal intros and pick up cleanly at the pre-drop groove bar.
     pub skip_slow_intros: bool,
     /// Align incoming track start so its Drop lands right on the downbeat Bass Swap.
@@ -54,11 +65,16 @@ impl Default for DjRules {
             max_play_secs: 78.0,
             lyrics_heavy_max_secs: 46.0,
             vocal_density_threshold: 0.44,
+            let_chorus_complete: true,
+            chorus_hold_max_secs: 36.0,
+            avoid_switching_on_words: true,
+            vocal_hold_max_secs: 18.0,
+            loop_clean_instrumental_tune: true,
             skip_slow_intros: true,
             align_incoming_drop_to_bass_swap: true,
             pre_drop_tease_bars: 12,
             transition_bars: 16,
-            fl_loop_beats: 4.0,
+            fl_loop_beats: 8.0,
             techno_bed_intensity: 0.42,
             harmonic_drone_glue: 0.22,
             min_bpm: 124.0,
@@ -149,6 +165,31 @@ impl DjRules {
                 "vocal_density_threshold" => {
                     if let Ok(v) = val.parse::<f32>() {
                         rules.vocal_density_threshold = v.clamp(0.15, 0.90);
+                    }
+                }
+                "let_chorus_complete" => {
+                    if let Some(b) = parse_bool(val) {
+                        rules.let_chorus_complete = b;
+                    }
+                }
+                "chorus_hold_max_secs" => {
+                    if let Ok(v) = val.parse::<f64>() {
+                        rules.chorus_hold_max_secs = v.clamp(4.0, 90.0);
+                    }
+                }
+                "avoid_switching_on_words" => {
+                    if let Some(b) = parse_bool(val) {
+                        rules.avoid_switching_on_words = b;
+                    }
+                }
+                "vocal_hold_max_secs" => {
+                    if let Ok(v) = val.parse::<f64>() {
+                        rules.vocal_hold_max_secs = v.clamp(2.0, 45.0);
+                    }
+                }
+                "loop_clean_instrumental_tune" => {
+                    if let Some(b) = parse_bool(val) {
+                        rules.loop_clean_instrumental_tune = b;
                     }
                 }
                 "skip_slow_intros" => {

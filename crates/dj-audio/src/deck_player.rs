@@ -177,8 +177,18 @@ impl AudioDeck {
         self.active_loop.is_none() && self.playhead >= track.buffer.frames.len() as f64
     }
 
-    /// Engages an FL-style beat-locked loop captured cleanly from the current beat boundary.
+    /// Engages an FL-style beat-locked loop captured cleanly from either the current beat boundary
+    /// or a specific `clean_source_secs` instrumental tune/groove position (never chopping words!).
     pub fn engage_fl_beat_loop(&mut self, loop_beats: f64, kick_isolation: f32) {
+        self.engage_fl_tune_loop(None, loop_beats, kick_isolation);
+    }
+
+    pub fn engage_fl_tune_loop(
+        &mut self,
+        clean_source_secs: Option<f64>,
+        loop_beats: f64,
+        kick_isolation: f32,
+    ) {
         let Some(track) = &self.track else {
             return;
         };
@@ -186,8 +196,13 @@ impl AudioDeck {
         let beat_samples = sr * 60.0 / f64::from(track.analysis.bpm.max(60.0));
         let first_beat = track.analysis.first_beat_secs * sr;
 
+        let anchor_sample = match clean_source_secs {
+            Some(secs) => secs * sr,
+            None => self.playhead,
+        };
+
         // Align loop capture cleanly to the nearest completed beat boundary.
-        let beats_elapsed = ((self.playhead - first_beat) / beat_samples)
+        let beats_elapsed = ((anchor_sample - first_beat) / beat_samples)
             .floor()
             .max(0.0);
         let aligned_start = (first_beat + beats_elapsed * beat_samples)
