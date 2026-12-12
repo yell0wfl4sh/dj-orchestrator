@@ -1,0 +1,1296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>DJ // ORCHESTRATOR — Hypnotic Live Booth</title>
+<style>
+  :root {
+    --bg: #05040a;
+    --glass: rgba(10, 9, 18, 0.62);
+    --glass-strong: rgba(12, 11, 22, 0.80);
+    --border: rgba(255, 255, 255, 0.09);
+    --text: #f3f1ff;
+    --muted: rgba(215, 210, 240, 0.58);
+    --accent: #e838ff;
+    --accent2: #00f0ff;
+    --gold: #ffae34;
+    --acid: #b8ff2c;
+    --danger: #ff3b6b;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  #stage {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    z-index: 0;
+  }
+
+  .vignette {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 1;
+    background: radial-gradient(circle at 50% 48%, rgba(5,4,10,0.06) 15%, rgba(5,4,10,0.58) 78%, rgba(4,3,8,0.88) 100%);
+  }
+
+  .hud {
+    position: relative;
+    z-index: 2;
+    width: 100vw;
+    height: 100vh;
+    padding: 20px 26px 22px;
+    display: grid;
+    grid-template-rows: auto 1fr auto auto;
+    gap: 14px;
+    transition: opacity 0.6s ease;
+  }
+
+  /* Zen mode dims secondary chrome so you can leave it hypnotically running all night */
+  body.zen .zen-hide {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(10px);
+  }
+  body.zen .deck-card {
+    background: rgba(8, 7, 15, 0.34);
+    border-color: rgba(255, 255, 255, 0.05);
+  }
+  .zen-hide {
+    transition: opacity 0.55s ease, transform 0.55s ease;
+  }
+
+  /* TOP BAR */
+  .topbar {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 16px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .live-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--acid);
+    box-shadow: 0 0 12px var(--acid);
+    animation: pulseDot 1.6s infinite ease-in-out;
+  }
+  .live-dot.paused {
+    background: var(--gold);
+    box-shadow: 0 0 10px var(--gold);
+    animation: none;
+  }
+  @keyframes pulseDot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.8); }
+  }
+
+  .brand-title {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.24em;
+    text-transform: uppercase;
+    color: rgba(245, 242, 255, 0.88);
+  }
+
+  .mood-pill {
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: var(--accent2);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .mood-pill:hover {
+    background: rgba(0, 240, 255, 0.14);
+    border-color: var(--accent2);
+  }
+
+  /* CENTER MASTER CLOCK */
+  .clock-cluster {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    padding: 9px 22px;
+    border-radius: 999px;
+    background: var(--glass);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid var(--border);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+  }
+
+  .bpm-readout {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .bpm-value {
+    font-size: 26px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: #fff;
+    text-shadow: 0 0 18px rgba(232, 56, 255, 0.45);
+  }
+  .bpm-unit {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.18em;
+    color: var(--muted);
+  }
+
+  .beat-grid {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+  .bar-label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.16em;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .beat-pips {
+    display: flex;
+    gap: 6px;
+  }
+  .pip {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.12);
+    transition: transform 0.08s ease, background 0.08s ease, box-shadow 0.08s ease;
+  }
+  .pip.active {
+    background: var(--accent2);
+    box-shadow: 0 0 14px var(--accent2);
+    transform: scale(1.22);
+  }
+  .pip.active.downbeat {
+    background: var(--accent);
+    box-shadow: 0 0 18px var(--accent);
+  }
+
+  .phase-pill {
+    padding: 5px 13px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #fff;
+    white-space: nowrap;
+  }
+  .phase-pill.mixing {
+    background: linear-gradient(90deg, rgba(232, 56, 255, 0.28), rgba(0, 240, 255, 0.28));
+    border-color: rgba(232, 56, 255, 0.65);
+    box-shadow: 0 0 22px rgba(232, 56, 255, 0.35);
+  }
+
+  /* CONTROLS */
+  .controls {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--glass);
+    backdrop-filter: blur(14px);
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: all 0.18s ease;
+  }
+  .btn:hover {
+    border-color: rgba(255, 255, 255, 0.32);
+    background: rgba(255, 255, 255, 0.11);
+    transform: translateY(-1px);
+  }
+  .btn:active { transform: translateY(0); }
+  .btn-mix {
+    border-color: rgba(255, 174, 52, 0.55);
+    color: var(--gold);
+    background: rgba(255, 174, 52, 0.12);
+  }
+  .btn-mix:hover {
+    background: rgba(255, 174, 52, 0.24);
+    box-shadow: 0 0 18px rgba(255, 174, 52, 0.32);
+  }
+  .btn-zen.active {
+    border-color: var(--accent2);
+    color: var(--accent2);
+    background: rgba(0, 240, 255, 0.14);
+  }
+
+  .bed-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 10px;
+    background: var(--glass);
+    border: 1px solid var(--border);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+  }
+  .bed-control input[type="range"] {
+    width: 68px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  /* MIDDLE HERO SPACE (keeps the hypnotic mandala breathing unobstructed!) */
+  .hero-space {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    pointer-events: none;
+    padding-bottom: 6px;
+  }
+
+  .now-playing-banner {
+    text-align: center;
+    max-width: 720px;
+    padding: 8px 20px;
+    border-radius: 16px;
+    background: rgba(5, 4, 10, 0.32);
+    backdrop-filter: blur(8px);
+  }
+  .np-eyebrow {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.26em;
+    text-transform: uppercase;
+    color: var(--accent2);
+    margin-bottom: 4px;
+  }
+  .np-title {
+    font-size: clamp(18px, 2.3vw, 28px);
+    font-weight: 800;
+    letter-spacing: -0.01em;
+    color: #fff;
+    text-shadow: 0 2px 24px rgba(0, 0, 0, 0.85);
+    line-height: 1.2;
+  }
+  .np-meta {
+    margin-top: 5px;
+    font-size: 12px;
+    color: var(--muted);
+    letter-spacing: 0.08em;
+  }
+
+  /* 4-STAGE KI/KI + FL CHOREOGRAPHY RIBBON */
+  .choreo-ribbon {
+    margin-top: 10px;
+    width: min(640px, 92vw);
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  .stage-step {
+    padding: 6px 10px;
+    border-radius: 10px;
+    background: rgba(10, 9, 18, 0.56);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    text-align: center;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    position: relative;
+    overflow: hidden;
+    transition: all 0.25s ease;
+  }
+  .stage-step.active {
+    color: #fff;
+    border-color: rgba(232, 56, 255, 0.72);
+    background: rgba(232, 56, 255, 0.18);
+    box-shadow: 0 0 22px rgba(232, 56, 255, 0.28);
+  }
+  .stage-step.done {
+    color: var(--acid);
+    border-color: rgba(184, 255, 44, 0.35);
+  }
+
+  /* DECKS GRID */
+  .decks {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    align-items: stretch;
+  }
+
+  .deck-card {
+    background: var(--glass);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 15px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    position: relative;
+    overflow: hidden;
+    transition: border-color 0.35s ease, box-shadow 0.35s ease, background 0.35s ease;
+  }
+  .deck-card.master {
+    border-color: var(--deck-color, rgba(232, 56, 255, 0.55));
+    box-shadow: 0 0 34px -8px var(--deck-glow, rgba(232, 56, 255, 0.35));
+  }
+  .deck-card.dim {
+    opacity: 0.74;
+  }
+
+  .deck-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+  .deck-id-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .deck-badge {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.18em;
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .tag {
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    padding: 3px 8px;
+    border-radius: 999px;
+    text-transform: uppercase;
+  }
+  .tag-onair {
+    background: rgba(184, 255, 44, 0.18);
+    color: var(--acid);
+    border: 1px solid rgba(184, 255, 44, 0.45);
+  }
+  .tag-loop {
+    background: rgba(255, 174, 52, 0.22);
+    color: var(--gold);
+    border: 1px solid rgba(255, 174, 52, 0.65);
+    animation: pulseDot 0.7s infinite;
+  }
+  .tag-key {
+    background: rgba(232, 56, 255, 0.16);
+    color: #fff;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+  }
+
+  .deck-stats {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+
+  .deck-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: #fff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* PROGRESS BAR WITH CUE MARKERS */
+  .progress-wrap {
+    position: relative;
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--deck-color, #e838ff), var(--accent2));
+    transition: width 0.12s linear;
+  }
+  .cue-mark {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    opacity: 0.9;
+  }
+  .cue-drop { background: var(--acid); }
+  .cue-mixout { background: var(--gold); box-shadow: 0 0 8px var(--gold); }
+
+  /* 4-BAND ISOLATOR + FILTER */
+  .dsp-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr) 1.35fr;
+    gap: 8px;
+    align-items: center;
+  }
+  .band-box {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .band-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .band-bar {
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .band-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.08s linear;
+  }
+  .fill-sub { background: linear-gradient(90deg, #ff3b6b, #ff8f3f); }
+  .fill-lmd { background: linear-gradient(90deg, #ffae34, #ffe14d); }
+  .fill-mid { background: linear-gradient(90deg, #e838ff, #9b6bff); }
+  .fill-hi  { background: linear-gradient(90deg, #00f0ff, #80ffea); }
+
+  .filter-track {
+    position: relative;
+    height: 6px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, rgba(255, 174, 52, 0.3), rgba(255,255,255,0.12) 50%, rgba(0, 240, 255, 0.35));
+  }
+  .filter-dot {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 0 10px #fff;
+    transform: translate(-50%, -50%);
+    transition: left 0.08s linear;
+  }
+
+  /* ROLLING 5-SONG QUEUE + MOOD SWITCHER */
+  .queue-panel {
+    background: var(--glass);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 13px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .queue-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .queue-title {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: rgba(245, 242, 255, 0.85);
+  }
+  .fetching-pill {
+    font-size: 11px;
+    color: var(--accent2);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .spinner {
+    width: 10px;
+    height: 10px;
+    border: 2px solid rgba(0, 240, 255, 0.25);
+    border-top-color: var(--accent2);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .queue-cards {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .q-card {
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-height: 66px;
+    justify-content: space-between;
+  }
+  .q-card.next {
+    border-color: rgba(0, 240, 255, 0.45);
+    background: rgba(0, 240, 255, 0.07);
+  }
+  .q-card.empty {
+    border-style: dashed;
+    opacity: 0.5;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .q-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    color: var(--muted);
+  }
+  .q-status {
+    color: var(--acid);
+  }
+  .q-card.next .q-status {
+    color: var(--accent2);
+  }
+  .q-name {
+    font-size: 12px;
+    font-weight: 700;
+    color: #fff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .q-meta {
+    font-size: 10px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mood-bar {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    padding-top: 2px;
+  }
+  .mood-chip {
+    appearance: none;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--muted);
+    padding: 5px 10px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: all 0.18s ease;
+  }
+  .mood-chip:hover {
+    color: #fff;
+    border-color: rgba(255, 255, 255, 0.35);
+  }
+  .mood-chip.active {
+    color: #05040a;
+    background: var(--accent2);
+    border-color: var(--accent2);
+    box-shadow: 0 0 14px rgba(0, 240, 255, 0.4);
+  }
+  .custom-mood-form {
+    margin-left: auto;
+    display: flex;
+    gap: 6px;
+  }
+  .custom-mood-input {
+    background: rgba(0, 0, 0, 0.38);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+    padding: 5px 12px;
+    color: #fff;
+    font-size: 11px;
+    width: 220px;
+    outline: none;
+  }
+  .custom-mood-input:focus {
+    border-color: var(--accent);
+  }
+
+  @media (max-width: 1080px) {
+    .queue-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .topbar { grid-template-columns: 1fr; justify-items: center; }
+    .controls { justify-content: center; }
+  }
+  @media (max-width: 760px) {
+    .decks { grid-template-columns: 1fr; }
+    .queue-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+  <div class="vignette"></div>
+
+  <main class="hud">
+    <!-- TOP BAR -->
+    <header class="topbar">
+      <div class="brand">
+        <span id="liveDot" class="live-dot"></span>
+        <span class="brand-title">DJ // ORCHESTRATOR</span>
+        <button id="moodPill" class="mood-pill" title="Active mood">techno-bollywood</button>
+      </div>
+
+      <div class="clock-cluster">
+        <div class="bpm-readout">
+          <span id="bpmVal" class="bpm-value">132.0</span>
+          <span class="bpm-unit">BPM</span>
+        </div>
+        <div class="beat-grid">
+          <span id="barVal" class="bar-label">BAR 001</span>
+          <div class="beat-pips">
+            <span class="pip" id="pip1"></span>
+            <span class="pip" id="pip2"></span>
+            <span class="pip" id="pip3"></span>
+            <span class="pip" id="pip4"></span>
+          </div>
+        </div>
+        <span id="phasePill" class="phase-pill">CRUISING</span>
+      </div>
+
+      <div class="controls">
+        <button id="btnMix" class="btn btn-mix zen-hide" title="Trigger KI/KI + FL transition on next bar downbeat">Mix Now</button>
+        <button id="btnPause" class="btn zen-hide">Pause</button>
+        <label class="bed-control zen-hide" title="909 Techno Percussion Bed intensity during FL breaks">
+          909 BED
+          <input id="bedSlider" type="range" min="0" max="100" value="42" />
+        </label>
+        <button id="btnZen" class="btn btn-zen" title="Toggle hypnotic Zen mode (Z)">Zen</button>
+      </div>
+    </header>
+
+    <!-- CENTER HYPNOTIC HERO -->
+    <section class="hero-space">
+      <div class="now-playing-banner">
+        <div id="npEyebrow" class="np-eyebrow">ON AIR • DECK A</div>
+        <div id="npTitle" class="np-title">Connecting to live booth...</div>
+        <div id="npMeta" class="np-meta">Waiting for audio stream</div>
+      </div>
+
+      <div class="choreo-ribbon" id="choreoRibbon">
+        <div class="stage-step" id="st-tease">1 • TEASE BG</div>
+        <div class="stage-step" id="st-loop">2 • FL KICK LOOP</div>
+        <div class="stage-step" id="st-swap">3 • BASS SWAP</div>
+        <div class="stage-step" id="st-ride">4 • ECHO RIDE</div>
+      </div>
+    </section>
+
+    <!-- DUAL DECK CARDS -->
+    <section class="decks">
+      <article class="deck-card" id="cardA">
+        <div class="deck-head">
+          <div class="deck-id-group">
+            <span class="deck-badge">DECK A</span>
+            <span id="aOnAir" class="tag tag-onair" style="display:none;">ON AIR</span>
+            <span id="aLoop" class="tag tag-loop" style="display:none;">FL LOOP</span>
+            <span id="aKey" class="tag tag-key">--</span>
+          </div>
+          <div class="deck-stats">
+            <span id="aBpm">--- BPM</span>
+            <span id="aTime">0:00 / 0:00</span>
+          </div>
+        </div>
+        <div id="aTitle" class="deck-title">Standby</div>
+        <div class="progress-wrap">
+          <div id="aProg" class="progress-fill"></div>
+          <div id="aDropMark" class="cue-mark cue-drop" style="display:none;" title="Drop cue"></div>
+          <div id="aMixMark" class="cue-mark cue-mixout" style="display:none;" title="MixOut cue"></div>
+        </div>
+        <div class="dsp-row zen-hide">
+          <div class="band-box"><div class="band-label"><span>SUB</span><span id="aSubV">100</span></div><div class="band-bar"><div id="aSubB" class="band-fill fill-sub" style="width:100%"></div></div></div>
+          <div class="band-box"><div class="band-label"><span>LMD</span><span id="aLmdV">100</span></div><div class="band-bar"><div id="aLmdB" class="band-fill fill-lmd" style="width:100%"></div></div></div>
+          <div class="band-box"><div class="band-label"><span>MID</span><span id="aMidV">100</span></div><div class="band-bar"><div id="aMidB" class="band-fill fill-mid" style="width:100%"></div></div></div>
+          <div class="band-box"><div class="band-label"><span>HI</span><span id="aHiV">100</span></div><div class="band-bar"><div id="aHiB" class="band-fill fill-hi" style="width:100%"></div></div></div>
+          <div class="band-box"><div class="band-label"><span>LPF</span><span id="aFltV">FLT 0.0</span><span>HPF</span></div><div class="filter-track"><div id="aFltD" class="filter-dot"></div></div></div>
+        </div>
+      </article>
+
+      <article class="deck-card" id="cardB">
+        <div class="deck-head">
+          <div class="deck-id-group">
+            <span class="deck-badge">DECK B</span>
+            <span id="bOnAir" class="tag tag-onair" style="display:none;">ON AIR</span>
+            <span id="bLoop" class="tag tag-loop" style="display:none;">FL LOOP</span>
+            <span id="bKey" class="tag tag-key">--</span>
+          </div>
+          <div class="deck-stats">
+            <span id="bBpm">--- BPM</span>
+            <span id="bTime">0:00 / 0:00</span>
+          </div>
+        </div>
+        <div id="bTitle" class="deck-title">Standby</div>
+        <div class="progress-wrap">
+          <div id="bProg" class="progress-fill"></div>
+          <div id="bDropMark" class="cue-mark cue-drop" style="display:none;" title="Drop cue"></div>
+          <div id="bMixMark" class="cue-mark cue-mixout" style="display:none;" title="MixOut cue"></div>
+        </div>
+        <div class="dsp-row zen-hide">
+          <div class="band-box"><div class="band-label"><span>SUB</span><span id="bSubV">0</span></div><div class="band-bar"><div id="bSubB" class="band-fill fill-sub" style="width:0%"></div></div></div>
+          <div class="band-box"><div class="band-label"><span>LMD</span><span id="bLmdV">0</span></div><div class="band-bar"><div id="bLmdB" class="band-fill fill-lmd" style="width:0%"></div></div></div>
+          <div class="band-box"><div class="band-label"><span>MID</span><span id="bMidV">0</span></div><div class="band-bar"><div id="bMidB" class="band-fill fill-mid" style="width:0%"></div></div></div>
+          <div class="band-box"><div class="band-label"><span>HI</span><span id="bHiV">0</span></div><div class="band-bar"><div id="bHiB" class="band-fill fill-hi" style="width:0%"></div></div></div>
+          <div class="band-box"><div class="band-label"><span>LPF</span><span id="bFltV">FLT 0.0</span><span>HPF</span></div><div class="filter-track"><div id="bFltD" class="filter-dot"></div></div></div>
+        </div>
+      </article>
+    </section>
+
+    <!-- ROLLING 5-SONG QUEUE + MOOD CONTROLS -->
+    <section class="queue-panel zen-hide">
+      <div class="queue-header">
+        <span id="queueTitle" class="queue-title">UP NEXT — ROLLING 5-SONG MOOD QUEUE</span>
+        <div id="fetchingPill" class="fetching-pill" style="display:none;">
+          <span class="spinner"></span>
+          <span id="fetchingText">Fetching...</span>
+        </div>
+      </div>
+
+      <div id="queueCards" class="queue-cards"></div>
+
+      <div class="mood-bar" id="moodBar">
+        <div id="moodChips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+        <form id="customMoodForm" class="custom-mood-form">
+          <input id="customMoodInput" class="custom-mood-input" type="text" placeholder="Type any mood & press Enter..." />
+          <button type="submit" class="btn" style="padding:5px 12px;border-radius:999px;">Go</button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+<script>
+(() => {
+  // Camelot key -> curated club neon hue (degrees)
+  const CAMELOT_HUES = {
+    '1': 330, '2': 355, '3': 24,  '4': 46,
+    '5': 85,  '6': 142, '7': 176, '8': 198,
+    '9': 230, '10': 266, '11': 292, '12': 312
+  };
+  function keyToHue(key, fallback) {
+    if (!key) return fallback;
+    const num = String(parseInt(key, 10));
+    return CAMELOT_HUES[num] ?? fallback;
+  }
+
+  let state = null;
+  let presetsRendered = false;
+  let lastPhaseCode = 'CRUISING';
+  let lastBeat = 0;
+
+  // Visual animation state (60fps smoothed)
+  let smoothSub = 0, smoothMid = 0, smoothHigh = 0, smoothRms = 0;
+  let currentHue = 290, secondaryHue = 190;
+  let swapFlash = 0;
+  let shockwaves = [];
+  let tunnelTime = 0;
+  let bedDragging = false;
+
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d');
+  let W = 0, H = 0, DPR = 1;
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function fmtTime(s) {
+    if (!s || !isFinite(s) || s < 0) return '0:00';
+    const m = Math.floor(s / 60);
+    const sec = Math.floor(s % 60);
+    return `${m}:${sec < 10 ? '0' : ''}${sec}`;
+  }
+
+  function updateDeckUI(prefix, deck, isMaster) {
+    const card = document.getElementById(prefix === 'a' ? 'cardA' : 'cardB');
+    const hue = keyToHue(deck.key, prefix === 'a' ? 295 : 190);
+    card.style.setProperty('--deck-color', `hsla(${hue}, 95%, 64%, 0.72)`);
+    card.style.setProperty('--deck-glow', `hsla(${hue}, 95%, 56%, 0.45)`);
+    card.classList.toggle('master', isMaster);
+    card.classList.toggle('dim', !deck.playing);
+
+    document.getElementById(`${prefix}OnAir`).style.display = isMaster ? 'inline-block' : 'none';
+    document.getElementById(`${prefix}Loop`).style.display = deck.looping ? 'inline-block' : 'none';
+    const keyEl = document.getElementById(`${prefix}Key`);
+    keyEl.textContent = deck.key || '--';
+    keyEl.style.borderColor = `hsla(${hue}, 90%, 65%, 0.65)`;
+    keyEl.style.background = `hsla(${hue}, 90%, 50%, 0.2)`;
+
+    document.getElementById(`${prefix}Bpm`).textContent = deck.bpm ? `${deck.bpm.toFixed(1)} BPM` : '--- BPM';
+    document.getElementById(`${prefix}Time`).textContent = `${fmtTime(deck.position_secs)} / ${fmtTime(deck.duration_secs)}`;
+    document.getElementById(`${prefix}Title`).textContent = deck.title || 'Standby';
+
+    const pct = deck.duration_secs > 0 ? Math.min(100, (deck.position_secs / deck.duration_secs) * 100) : 0;
+    document.getElementById(`${prefix}Prog`).style.width = `${pct.toFixed(2)}%`;
+
+    const dropMark = document.getElementById(`${prefix}DropMark`);
+    if (deck.drop_secs != null && deck.duration_secs > 0) {
+      dropMark.style.display = 'block';
+      dropMark.style.left = `${Math.min(99, (deck.drop_secs / deck.duration_secs) * 100)}%`;
+    } else {
+      dropMark.style.display = 'none';
+    }
+    const mixMark = document.getElementById(`${prefix}MixMark`);
+    if (deck.mix_out_secs != null && deck.duration_secs > 0) {
+      mixMark.style.display = 'block';
+      mixMark.style.left = `${Math.min(99, (deck.mix_out_secs / deck.duration_secs) * 100)}%`;
+    } else {
+      mixMark.style.display = 'none';
+    }
+
+    const setBand = (idBase, val) => {
+      const p = Math.round(Math.max(0, Math.min(1.5, val)) * 100);
+      document.getElementById(`${prefix}${idBase}V`).textContent = p;
+      document.getElementById(`${prefix}${idBase}B`).style.width = `${Math.min(100, p)}%`;
+    };
+    setBand('Sub', deck.sub);
+    setBand('Lmd', deck.low_mid);
+    setBand('Mid', deck.mid);
+    setBand('Hi', deck.high);
+
+    const fltPct = ((deck.filter_knob + 1) / 2) * 100;
+    document.getElementById(`${prefix}FltD`).style.left = `${fltPct.toFixed(1)}%`;
+    document.getElementById(`${prefix}FltV`).textContent = `FLT ${deck.filter_knob >= 0 ? '+' : ''}${deck.filter_knob.toFixed(2)}`;
+  }
+
+  function applyState(s) {
+    state = s;
+
+    // Trigger visual shockwaves on downbeats and bass swaps!
+    if (s.beat_in_bar !== lastBeat) {
+      if (s.beat_in_bar === 1 && !s.paused) {
+        shockwaves.push({ r: 0.08, alpha: 0.55 + smoothSub * 0.4, hue: currentHue, width: 2.5 });
+      }
+      lastBeat = s.beat_in_bar;
+    }
+    if (s.phase_code === 'ECHO_RIDE' && lastPhaseCode !== 'ECHO_RIDE') {
+      swapFlash = 1.0;
+      shockwaves.push({ r: 0.05, alpha: 1.0, hue: secondaryHue, width: 5.5 });
+    }
+    lastPhaseCode = s.phase_code;
+
+    // Top bar
+    document.getElementById('liveDot').classList.toggle('paused', s.paused);
+    document.getElementById('moodPill').textContent = s.mood_slug;
+    document.getElementById('bpmVal').textContent = s.master_bpm.toFixed(1);
+    document.getElementById('barVal').textContent = `BAR ${String(s.bar).padStart(3, '0')}`;
+    for (let i = 1; i <= 4; i++) {
+      const pip = document.getElementById(`pip${i}`);
+      pip.classList.toggle('active', s.beat_in_bar === i && !s.paused);
+      pip.classList.toggle('downbeat', i === 1);
+    }
+
+    const phasePill = document.getElementById('phasePill');
+    const isMixing = s.phase_code !== 'CRUISING';
+    phasePill.textContent = isMixing
+      ? `${s.phase} • ${Math.round(s.transition_progress * 100)}%`
+      : 'CRUISING';
+    phasePill.classList.toggle('mixing', isMixing);
+
+    document.getElementById('btnPause').textContent = s.paused ? 'Resume' : 'Pause';
+    if (!bedDragging) {
+      document.getElementById('bedSlider').value = Math.round(s.techno_bed_intensity * 100);
+    }
+
+    // Center now-playing hero
+    const isA = s.active_deck === 'Deck A';
+    const activeDeck = isA ? s.deck_a : s.deck_b;
+    const otherDeck = isA ? s.deck_b : s.deck_a;
+
+    const targetHue = keyToHue(activeDeck.key, 290);
+    const targetSec = keyToHue(otherDeck.key, (targetHue + 130) % 360);
+    currentHue += ((targetHue - currentHue + 540) % 360 - 180) * 0.08;
+    secondaryHue += ((targetSec - secondaryHue + 540) % 360 - 180) * 0.08;
+
+    document.getElementById('npEyebrow').textContent = isMixing
+      ? `MIXING LIVE • ${s.phase} • 909 BED ${Math.round(s.techno_bed_level * 100)}%`
+      : `ON AIR • ${s.active_deck.toUpperCase()} • TRACK #${s.tracks_played}`;
+    document.getElementById('npTitle').textContent = activeDeck.title || 'Loading first track...';
+
+    const rem = Math.max(0, (activeDeck.mix_out_secs ?? activeDeck.duration_secs) - activeDeck.position_secs);
+    document.getElementById('npMeta').textContent = isMixing && otherDeck.title
+      ? `Blending with → ${otherDeck.title}`
+      : `${activeDeck.key || '--'} • Next mix in ~${fmtTime(rem)} • ${s.mood_description}`;
+
+    // 4-Stage Choreography Ribbon
+    const stages = [
+      ['st-tease', 'TEASE', 1],
+      ['st-loop', 'FL_LOOP', 2],
+      ['st-swap', 'BASS_SWAP', 3],
+      ['st-ride', 'ECHO_RIDE', 4]
+    ];
+    const orderMap = { CRUISING: 0, TEASE: 1, FL_LOOP: 2, BASS_SWAP: 3, ECHO_RIDE: 4 };
+    const curRank = orderMap[s.phase_code] || 0;
+    for (const [id, code, rank] of stages) {
+      const el = document.getElementById(id);
+      el.classList.toggle('active', s.phase_code === code);
+      el.classList.toggle('done', curRank > rank);
+    }
+
+    // Decks
+    updateDeckUI('a', s.deck_a, isA);
+    updateDeckUI('b', s.deck_b, !isA);
+
+    // Queue (5 slots)
+    document.getElementById('queueTitle').textContent = s.local_mode
+      ? `UP NEXT — LOCAL CRATE (${s.queue.length} REMAINING)`
+      : `UP NEXT — ROLLING ${s.lookahead}-SONG MOOD QUEUE (${s.queue.length}/${s.lookahead} READY)`;
+
+    const fetchPill = document.getElementById('fetchingPill');
+    if (s.currently_downloading) {
+      fetchPill.style.display = 'flex';
+      document.getElementById('fetchingText').textContent = `Downloading: ${s.currently_downloading}`;
+    } else {
+      fetchPill.style.display = 'none';
+    }
+
+    const qContainer = document.getElementById('queueCards');
+    const slots = Math.max(5, Math.min(5, s.lookahead || 5));
+    let html = '';
+    for (let i = 0; i < slots; i++) {
+      const item = s.queue[i];
+      if (item) {
+        const cls = i === 0 ? 'q-card next' : 'q-card';
+        const hue = keyToHue(item.key, 200);
+        html += `<div class="${cls}">
+          <div class="q-top"><span>#${i + 1}</span><span class="q-status">${item.status}</span></div>
+          <div class="q-name" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+          <div class="q-meta">${item.bpm.toFixed(0)} BPM • <span style="color:hsl(${hue},95%,72%)">${item.key}</span> • ${fmtTime(item.duration_secs)}</div>
+        </div>`;
+      } else {
+        html += `<div class="q-card empty">${s.currently_downloading && i === s.queue.length ? 'Downloading...' : `Slot #${i + 1} standby`}</div>`;
+      }
+    }
+    qContainer.innerHTML = html;
+
+    // Mood presets (render once, update active chip)
+    if (!presetsRendered && Array.isArray(s.presets)) {
+      presetsRendered = true;
+      const chipWrap = document.getElementById('moodChips');
+      chipWrap.innerHTML = s.presets
+        .map(p => `<button class="mood-chip" data-mood="${p.name}" title="${escapeHtml(p.description)}">${p.name}</button>`)
+        .join('');
+      chipWrap.querySelectorAll('.mood-chip').forEach(btn => {
+        btn.addEventListener('click', () => switchMood(btn.dataset.mood));
+      });
+    }
+    document.querySelectorAll('.mood-chip').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.mood === s.mood_slug);
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+  }
+
+  // Controls
+  async function postJson(url, body) {
+    try {
+      await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : '{}'
+      });
+    } catch (_) {}
+  }
+
+  function switchMood(mood) {
+    if (!mood) return;
+    postJson('/api/mood', { mood });
+  }
+
+  document.getElementById('btnMix').addEventListener('click', () => postJson('/api/mix-now'));
+  document.getElementById('btnPause').addEventListener('click', () => postJson('/api/pause'));
+
+  const bedSlider = document.getElementById('bedSlider');
+  bedSlider.addEventListener('pointerdown', () => { bedDragging = true; });
+  bedSlider.addEventListener('pointerup', () => { bedDragging = false; });
+  bedSlider.addEventListener('input', () => {
+    postJson('/api/bed', { intensity: Number(bedSlider.value) / 100 });
+  });
+
+  document.getElementById('customMoodForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const input = document.getElementById('customMoodInput');
+    const val = input.value.trim();
+    if (val) {
+      switchMood(val);
+      input.value = '';
+    }
+  });
+
+  function toggleZen() {
+    document.body.classList.toggle('zen');
+    document.getElementById('btnZen').classList.toggle('active', document.body.classList.contains('zen'));
+  }
+  document.getElementById('btnZen').addEventListener('click', toggleZen);
+  window.addEventListener('keydown', e => {
+    if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+    if (e.key === 'z' || e.key === 'Z') toggleZen();
+    if (e.key === 'f' || e.key === 'F') {
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+      else document.exitFullscreen?.();
+    }
+    if (e.key === ' ') { e.preventDefault(); postJson('/api/pause'); }
+    if (e.key === 'm' || e.key === 'M') postJson('/api/mix-now');
+  });
+
+  // Live 30fps SSE stream with automatic reconnect
+  function connectStream() {
+    const es = new EventSource('/api/events');
+    es.onmessage = ev => {
+      try { applyState(JSON.parse(ev.data)); } catch (_) {}
+    };
+    es.onerror = () => {
+      es.close();
+      setTimeout(connectStream, 1500);
+    };
+  }
+  connectStream();
+
+  // =========================================================================
+  // 60 FPS HYPNOTIC SACRED-GEOMETRY + ACID-TRANCE VISUALIZER
+  // =========================================================================
+  function renderFrame() {
+    requestAnimationFrame(renderFrame);
+
+    const m = state?.meters || { sub: 0.15, mid: 0.1, high: 0.1, rms: 0.12, peak: 0.15, waveform: [] };
+    const bpm = state?.master_bpm || 132;
+    const beatPhase = state?.beat_phase || 0;
+    const isLooping = state?.phase_code === 'FL_LOOP' || state?.phase_code === 'BASS_SWAP';
+    const isMixing = state && state.phase_code !== 'CRUISING';
+
+    smoothSub += (m.sub - smoothSub) * 0.24;
+    smoothMid += (m.mid - smoothMid) * 0.20;
+    smoothHigh += (m.high - smoothHigh) * 0.28;
+    smoothRms += (m.rms - smoothRms) * 0.18;
+    swapFlash *= 0.93;
+
+    const speed = (state?.paused ? 0.002 : (bpm / 132) * (0.011 + smoothSub * 0.014));
+    tunnelTime += speed;
+
+    const cx = W * 0.5;
+    const cy = H * 0.43;
+    const minDim = Math.min(W, H);
+
+    // Subtle trail persistence for silky hypnotic motion blur
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = `rgba(5, 4, 11, ${isLooping ? 0.22 : 0.16})`;
+    ctx.fillRect(0, 0, W, H);
+
+    // Dual-hue ambient nebula breathing with sub-bass
+    const kickPulse = Math.pow(1 - beatPhase, 3.0) * (0.45 + smoothSub * 0.9);
+    const nebulaR = minDim * (0.58 + smoothSub * 0.22 + kickPulse * 0.08);
+    const grad = ctx.createRadialGradient(cx, cy, 10, cx, cy, nebulaR);
+    grad.addColorStop(0, `hsla(${currentHue}, 95%, 52%, ${0.22 + smoothSub * 0.26 + swapFlash * 0.3})`);
+    grad.addColorStop(0.45, `hsla(${secondaryHue}, 90%, 42%, ${isMixing ? 0.16 : 0.08})`);
+    grad.addColorStop(1, 'rgba(5, 4, 11, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.globalCompositeOperation = 'lighter';
+
+    // 1) Infinite Hypnotic Yantra / Acid Tunnel Rings
+    const ringCount = 15;
+    const sides = isLooping ? 8 : 12;
+    for (let i = 0; i < ringCount; i++) {
+      const depth = ((i / ringCount) + (tunnelTime * 0.35)) % 1;
+      const eased = Math.pow(depth, 2.25);
+      const radius = eased * minDim * 0.68 + 14 + kickPulse * 14 * eased;
+      const rot = tunnelTime * (i % 2 === 0 ? 0.7 : -0.55) + depth * Math.PI * 1.4;
+      const hue = (currentHue + depth * 75 + (isMixing ? 40 : 0)) % 360;
+      const alpha = Math.sin(depth * Math.PI) * (0.20 + smoothMid * 0.42);
+
+      ctx.beginPath();
+      const petals = sides;
+      const wobble = 0.06 + smoothHigh * 0.14;
+      for (let s = 0; s <= petals * 4; s++) {
+        const a = (s / (petals * 4)) * Math.PI * 2 + rot;
+        const r = radius * (1 + Math.sin(a * petals - tunnelTime * 3.0) * wobble);
+        const x = Math.cos(a) * r;
+        const y = Math.sin(a) * r;
+        if (s === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = `hsla(${hue}, 95%, 64%, ${alpha})`;
+      ctx.lineWidth = 1.0 + eased * 1.8 + smoothSub * 1.1;
+      ctx.stroke();
+    }
+
+    // 2) FL-Studio 16-Step Strobe Sequencer Ring (illuminates tightly during FL kick loops!)
+    const stepR = minDim * (0.20 + kickPulse * 0.015);
+    const activeStep = Math.floor(((state?.bar || 1) * 4 + (state?.beat_in_bar || 1) - 1 + beatPhase) * 4) % 16;
+    for (let st = 0; st < 16; st++) {
+      const a0 = (st / 16) * Math.PI * 2 - Math.PI / 2;
+      const a1 = a0 + (Math.PI * 2 / 16) * 0.72;
+      const isQuarter = st % 4 === 0;
+      const isLit = st === activeStep;
+      ctx.beginPath();
+      ctx.arc(0, 0, stepR, a0, a1);
+      ctx.strokeStyle = isLit
+        ? `hsla(${secondaryHue}, 100%, 72%, ${isLooping ? 0.95 : 0.72})`
+        : isQuarter
+          ? `hsla(${currentHue}, 95%, 65%, ${isLooping ? 0.55 : 0.25})`
+          : `rgba(255, 255, 255, ${isLooping ? 0.18 : 0.07})`;
+      ctx.lineWidth = isLit ? 6 : (isQuarter ? 3.2 : 1.8);
+      ctx.stroke();
+    }
+
+    // 3) Live 360-Degree Audio-Reactive Oscilloscope Halo
+    const wave = m.waveform;
+    if (wave && wave.length > 4) {
+      const baseR = minDim * (0.145 + smoothSub * 0.045);
+      const amp = minDim * (0.075 + smoothRms * 0.08);
+      ctx.beginPath();
+      for (let i = 0; i <= wave.length; i++) {
+        const v = wave[i % wave.length] || 0;
+        const a = (i / wave.length) * Math.PI * 2 - Math.PI / 2 + tunnelTime * 0.4;
+        const r = baseR + v * amp;
+        const x = Math.cos(a) * r;
+        const y = Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = `hsla(${(currentHue + 35) % 360}, 100%, 76%, ${0.65 + smoothHigh * 0.35})`;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      // Mirrored inner ghost halo
+      ctx.beginPath();
+      for (let i = 0; i <= wave.length; i++) {
+        const v = wave[i % wave.length] || 0;
+        const a = -(i / wave.length) * Math.PI * 2 - Math.PI / 2 - tunnelTime * 0.6;
+        const r = baseR * 0.72 - v * amp * 0.65;
+        const x = Math.cos(a) * r;
+        const y = Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = `hsla(${secondaryHue}, 100%, 70%, 0.45)`;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+
+    // 4) Central Breathing Kick Core
+    const coreR = minDim * (0.045 + kickPulse * 0.032 + smoothSub * 0.025);
+    const coreGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, coreR * 2.2);
+    coreGrad.addColorStop(0, `hsla(${currentHue}, 100%, 88%, ${0.75 + kickPulse * 0.25})`);
+    coreGrad.addColorStop(0.5, `hsla(${currentHue}, 95%, 58%, 0.32)`);
+    coreGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = coreGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, coreR * 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 5) Expanding Beat / Bass-Swap Shockwaves
+    for (let i = shockwaves.length - 1; i >= 0; i--) {
+      const sw = shockwaves[i];
+      sw.r += 0.012 + smoothSub * 0.014;
+      sw.alpha *= 0.945;
+      if (sw.alpha < 0.015 || sw.r > 1.2) {
+        shockwaves.splice(i, 1);
+        continue;
+      }
+      ctx.beginPath();
+      ctx.arc(0, 0, sw.r * minDim * 0.75, 0, Math.PI * 2);
+      ctx.strokeStyle = `hsla(${sw.hue}, 100%, 72%, ${sw.alpha})`;
+      ctx.lineWidth = sw.width;
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  requestAnimationFrame(renderFrame);
+})();
+</script>
+</body>
+</html>

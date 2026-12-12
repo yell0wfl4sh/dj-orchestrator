@@ -233,6 +233,8 @@ dependencies = [
  "dj-audio",
  "dj-core",
  "dj-curator",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

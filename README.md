@@ -35,19 +35,25 @@ dj-orchestrator/
 
 ## Quickstart
 
-### Live Auto-DJ Mode (Rolling 5-Song Mood Downloader + Real-Time Speakers)
+### Live Auto-DJ Mode + Hypnotic 60fps Booth UI (`http://127.0.0.1:7777`)
 
-Requires `yt-dlp` and `ffmpeg` on `PATH` for automatic mood-based downloading:
+Requires `yt-dlp` and `ffmpeg` on `PATH` (WinGet installs are auto-discovered) for automatic mood-based downloading:
 
 ```powershell
-# Default mood: techno-bollywood (KI/KI x Hindi/Desi club blends), keeping next 5 songs queued ahead
-cargo run --release -p dj-cli -- live --mood techno-bollywood --lookahead 5
+# Launch live speaker mixing + hypnotic Web UI (opens in browser automatically with --open):
+cargo run --release -p dj-cli -- live --mood techno-bollywood --lookahead 5 --open
 
-# Try other built-in moods or ANY custom phrase:
+# Keyboard shortcuts inside the Web UI:
+#   Z     Toggle Zen mode (ambient full-screen hypnotic visuals)
+#   F     Fullscreen
+#   M     Mix Now (trigger 16-bar KI/KI + FL overlap on next bar downbeat)
+#   Space Pause / Resume
+
+# Try other built-in moods or switch moods live inside the browser UI:
 cargo run --release -p dj-cli -- moods
-cargo run --release -p dj-cli -- live --mood euphoric-trance
-cargo run --release -p dj-cli -- live --mood sufi-hypnotic --record sets/sufi_live.wav
-cargo run --release -p dj-cli -- live --mood "monsoon midnight mumbai techno"
+cargo run --release -p dj-cli -- live --mood euphoric-trance --open
+cargo run --release -p dj-cli -- live --mood sufi-hypnotic --record sets/sufi_live.wav --open
+cargo run --release -p dj-cli -- live --mood "monsoon midnight mumbai techno" --open
 ```
 
 ### Mix Your Own Local Folder of Songs (Offline)

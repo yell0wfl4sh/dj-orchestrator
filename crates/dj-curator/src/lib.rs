@@ -2,6 +2,7 @@ pub mod downloader;
 pub mod mood;
 
 pub use downloader::{
-    load_local_crate, DownloadStatus, PrefetchState, RollingDownloaderHandle, TrackReady,
+    clean_display_title, load_local_crate, DownloadStatus, PrefetchState, RollingDownloaderHandle,
+    TrackReady, UpcomingTrack,
 };
 pub use mood::{MoodPreset, MoodProfile};

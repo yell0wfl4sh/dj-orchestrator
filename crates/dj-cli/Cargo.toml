@@ -19,3 +19,5 @@ dj-core = { path = "../dj-core" }
 dj-audio = { path = "../dj-audio" }
 dj-curator = { path = "../dj-curator" }
 dj-adapters = { path = "../dj-adapters" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

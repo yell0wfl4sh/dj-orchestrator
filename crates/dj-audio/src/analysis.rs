@@ -144,6 +144,7 @@ fn estimate_bpm(onset: &[f32], env_rate: f32) -> f32 {
     let mut best_score = -1.0_f32;
 
     // Scan 72..=164 BPM in 0.5 BPM increments using harmonic comb autocorrelation.
+    let mut scores = vec![0.0_f32; 329];
     let mut candidate_x2 = 144u32;
     while candidate_x2 <= 328 {
         let bpm = candidate_x2 as f32 * 0.5;
@@ -165,12 +166,28 @@ fn estimate_bpm(onset: &[f32], env_rate: f32) -> f32 {
         // Gentle techno/club tempo prior centered around 132 BPM to avoid subharmonic confusion.
         let prior = 1.0 + 0.14 * (-((bpm - 132.0) / 28.0).powi(2)).exp();
         let score = corr * prior;
+        scores[candidate_x2 as usize] = score;
 
         if score > best_score {
             best_score = score;
             best_bpm = bpm;
         }
         candidate_x2 += 1;
+    }
+
+    // Disambiguate 3/2 subharmonic trap (e.g. 91 BPM detected on a 136.5 BPM techno track).
+    if (84.0..=106.0).contains(&best_bpm) {
+        let triple_half_idx = ((best_bpm * 1.5) * 2.0).round() as usize;
+        if (144..=328).contains(&triple_half_idx) {
+            let local_peak = (triple_half_idx.saturating_sub(2)..=(triple_half_idx + 2).min(328))
+                .map(|idx| (idx, scores[idx]))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((idx, s)) = local_peak {
+                if s >= best_score * 0.72 {
+                    best_bpm = idx as f32 * 0.5;
+                }
+            }
+        }
     }
 
     // Fold very slow half-time tracks into playable double-time range.

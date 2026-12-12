@@ -1,6 +1,9 @@
+mod web;
+
 use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -19,7 +22,9 @@ use dj_core::orchestrator::{DjOrchestrator, OrchestratorConfig};
 use dj_core::planner::{EnergyCurve, HarmonicEnergySelector};
 use dj_core::track::{CamelotKey, CamelotMode, CueKind, CuePoint, TrackId, TrackMetadata};
 use dj_core::transition::TransitionStyle;
-use dj_curator::{load_local_crate, MoodProfile, RollingDownloaderHandle};
+use dj_curator::{clean_display_title, load_local_crate, MoodProfile, RollingDownloaderHandle};
+
+use crate::web::{start_web_ui, BoothControl};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -47,9 +52,12 @@ fn print_help() {
     println!("  dj-orchestrator <COMMAND> [OPTIONS]");
     println!();
     println!("COMMANDS:");
-    println!("  live       Stream continuous beat-locked DJ mix to speakers with rolling 5-song mood downloader");
+    println!("  live       Stream continuous beat-locked DJ mix + hypnotic 60fps Web UI");
     println!("               --mood <name|text>   Mood preset or free-form mood (default: techno-bollywood)");
     println!("               --lookahead <N>      Songs to keep downloaded ahead (default: 5)");
+    println!("               --port <PORT>        Local Web UI port (default: 7777)");
+    println!("               --open               Automatically open the Web UI in your browser");
+    println!("               --no-ui              Disable the embedded Web UI server");
     println!("               --local-dir <path>   Mix a local folder of Hindi/Indian/techno audio files instead");
     println!("               --record <file.wav>  Optionally record the live set to a WAV file");
     println!(
@@ -70,7 +78,7 @@ fn print_help() {
     println!(
         "               --out <file.wav>     Output WAV path (default: ./sets/kiki_desi_demo.wav)"
     );
-    println!("               --duration <secs>    Duration in seconds (default: 72)");
+    println!("               --duration <secs>    Duration in seconds (default: 68)");
     println!("  analyze    Inspect BPM, downbeat, Camelot key, energy & cues of any audio file");
     println!("               <file>               Path to .mp3/.wav/.flac/.ogg/.m4a");
     println!("  moods      List built-in Indian/Hindi + techno mood presets");
@@ -91,17 +99,37 @@ fn find_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open").arg(url).spawn();
+}
+
 fn run_live(args: &[String]) {
     let mood_input = find_flag(args, "--mood").unwrap_or_else(|| "techno-bollywood".to_string());
     let lookahead: usize = find_flag(args, "--lookahead")
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
+    let port: u16 = find_flag(args, "--port")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7777);
+    let no_ui = has_flag(args, "--no-ui");
+    let should_open = has_flag(args, "--open");
     let local_dir = find_flag(args, "--local-dir").map(PathBuf::from);
     let record_path = find_flag(args, "--record").map(PathBuf::from);
     let max_track_secs: Option<f64> =
         find_flag(args, "--max-track-secs").and_then(|v| v.parse().ok());
 
-    let mood = MoodProfile::from_input(&mood_input);
+    let mut mood = MoodProfile::from_input(&mood_input);
+    let is_local_mode = local_dir.is_some();
+
     println!("=== dj-orchestrator LIVE BOOTH ===");
     println!("Mood: {} — {}", mood.slug, mood.description);
     println!(
@@ -118,6 +146,33 @@ fn run_live(args: &[String]) {
 
     let engine = Arc::new(Mutex::new(engine_inner));
     let engine_queue_depth = Arc::new(Mutex::new(0usize));
+
+    let booth = Arc::new(Mutex::new(BoothControl {
+        engine: Arc::clone(&engine),
+        mood_slug: mood.slug.clone(),
+        mood_description: mood.description.clone(),
+        lookahead,
+        local_mode: is_local_mode,
+        prefetch: Default::default(),
+        pending_mood_change: None,
+    }));
+
+    // Start the hypnotic 60fps Web UI immediately so the user can watch tracks load & mix live!
+    if !no_ui {
+        match start_web_ui(port, Arc::clone(&booth)) {
+            Ok(url) => {
+                println!("Hypnotic DJ Booth UI: {url}");
+                if should_open {
+                    open_browser(&url);
+                }
+            }
+            Err(err) => {
+                eprintln!("Web UI disabled ({err})");
+            }
+        }
+    }
+
+    let queue_dir = PathBuf::from("audio").join("queue");
     let mut downloader: Option<RollingDownloaderHandle> = None;
 
     if let Some(dir) = local_dir {
@@ -129,7 +184,8 @@ fn run_live(args: &[String]) {
                     tracks.len()
                 );
                 if let Ok(mut guard) = engine.lock() {
-                    for track in tracks {
+                    for mut track in tracks {
+                        track.metadata.title = clean_display_title(&track.metadata.title);
                         println!(
                             "  + {} ({:.1} BPM, {}, energy {:.2})",
                             track.metadata.title,
@@ -147,20 +203,24 @@ fn run_live(args: &[String]) {
             }
         }
     } else {
-        let queue_dir = PathBuf::from("audio").join("queue");
         println!(
             "Starting rolling mood downloader: keeping next {lookahead} tracks buffered in {} ...",
             queue_dir.join(&mood.slug).display()
         );
         let handle = RollingDownloaderHandle::start(
             mood.clone(),
-            queue_dir,
+            queue_dir.clone(),
             lookahead,
             Arc::clone(&engine_queue_depth),
         );
         println!("Waiting for first track to download & analyze (background prefetch continues for next {lookahead})...");
         let mut played = HashSet::new();
         loop {
+            let st = handle.snapshot();
+            if let Ok(mut ctx) = booth.lock() {
+                ctx.prefetch = st.clone();
+            }
+
             if let Some(ready) =
                 handle.pop_best_next(None, &played, mood.energy_curve.target_at(0.0))
             {
@@ -177,11 +237,10 @@ fn run_live(args: &[String]) {
                 }
                 break;
             }
-            let st = handle.snapshot();
             if let Some(err) = st.last_error {
                 eprintln!("  [downloader notice] {err}");
             }
-            thread::sleep(Duration::from_millis(800));
+            thread::sleep(Duration::from_millis(500));
         }
         downloader = Some(handle);
     }
@@ -215,8 +274,45 @@ fn run_live(args: &[String]) {
     let mut tick = 0u64;
 
     loop {
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(Duration::from_millis(500));
         tick += 1;
+
+        // Handle live mood changes requested from the Web UI!
+        let requested_mood = booth
+            .lock()
+            .ok()
+            .and_then(|mut ctx| ctx.pending_mood_change.take());
+        if let Some(new_mood_str) = requested_mood {
+            let new_mood = MoodProfile::from_input(&new_mood_str);
+            println!(
+                "\n>> [MOOD SWITCH] {} — {}",
+                new_mood.slug, new_mood.description
+            );
+            mood = new_mood.clone();
+
+            if let Ok(mut eng) = engine.lock() {
+                eng.set_mix_style(mood.mix_style.clone());
+                eng.clear_queue();
+            }
+
+            if !is_local_mode {
+                if let Some(mut old_dl) = downloader.take() {
+                    old_dl.stop();
+                }
+                downloader = Some(RollingDownloaderHandle::start(
+                    mood.clone(),
+                    queue_dir.clone(),
+                    lookahead,
+                    Arc::clone(&engine_queue_depth),
+                ));
+            }
+
+            if let Ok(mut ctx) = booth.lock() {
+                ctx.mood_slug = mood.slug.clone();
+                ctx.mood_description = mood.description.clone();
+                ctx.prefetch = Default::default();
+            }
+        }
 
         let snap = match engine.lock() {
             Ok(guard) => guard.snapshot(),
@@ -229,30 +325,31 @@ fn run_live(args: &[String]) {
 
         // Feed the mixer from the 5-song rolling downloader whenever mixer queue < 2.
         if let Some(dl) = &downloader {
+            if let Ok(mut ctx) = booth.lock() {
+                ctx.prefetch = dl.snapshot();
+            }
+
             if snap.queued_count < 2 {
                 let progress = (snap.tracks_played as f32 / 12.0).min(1.0);
                 let target_energy = mood.energy_curve.target_at(progress);
 
-                let active_meta = engine.lock().ok().and_then(|g| {
-                    let s = g.snapshot();
-                    let deck_snap = if s.active_deck == DeckId::A {
-                        &s.deck_a
-                    } else {
-                        &s.deck_b
-                    };
-                    deck_snap.title.as_ref().map(|title| TrackMetadata {
-                        id: TrackId::new(title.to_lowercase()),
-                        title: title.clone(),
-                        artist: "Active".to_string(),
-                        bpm: deck_snap.bpm.unwrap_or(s.master_bpm),
-                        key: deck_snap
-                            .key
-                            .unwrap_or_else(|| CamelotKey::new(8, CamelotMode::A).expect("key")),
-                        energy: target_energy,
-                        duration_secs: deck_snap.duration_secs,
-                        uri: String::new(),
-                        cues: Vec::new(),
-                    })
+                let deck_snap = if snap.active_deck == DeckId::A {
+                    &snap.deck_a
+                } else {
+                    &snap.deck_b
+                };
+                let active_meta = deck_snap.title.as_ref().map(|title| TrackMetadata {
+                    id: TrackId::new(title.to_lowercase()),
+                    title: title.clone(),
+                    artist: "Active".to_string(),
+                    bpm: deck_snap.bpm.unwrap_or(snap.master_bpm),
+                    key: deck_snap
+                        .key
+                        .unwrap_or_else(|| CamelotKey::new(8, CamelotMode::A).expect("key")),
+                    energy: target_energy,
+                    duration_secs: deck_snap.duration_secs,
+                    uri: String::new(),
+                    cues: Vec::new(),
                 });
 
                 if let Some(ready) =
@@ -268,11 +365,14 @@ fn run_live(args: &[String]) {
                     if let Ok(mut guard) = engine.lock() {
                         guard.enqueue_track(ready.track);
                     }
+                    if let Ok(mut ctx) = booth.lock() {
+                        ctx.prefetch = dl.snapshot();
+                    }
                 }
             }
         }
 
-        if tick.is_multiple_of(2) {
+        if tick.is_multiple_of(4) {
             print_hud(&snap, downloader.as_ref());
         }
 

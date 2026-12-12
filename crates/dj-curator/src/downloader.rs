@@ -22,14 +22,41 @@ pub struct DownloadStatus {
     pub state: String,
 }
 
-/// Shared rolling-prefetch state readable by the live CLI HUD.
-#[derive(Debug, Default)]
+/// Structured metadata for a downloaded & analyzed track waiting in the rolling lookahead queue.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpcomingTrack {
+    pub title: String,
+    pub bpm: f32,
+    pub key: String,
+    pub energy: f32,
+    pub duration_secs: f64,
+    pub source_query: String,
+}
+
+/// Shared rolling-prefetch state readable by the live CLI HUD and Web UI.
+#[derive(Debug, Default, Clone)]
 pub struct PrefetchState {
     pub target_lookahead: usize,
     pub downloaded_total: usize,
     pub currently_downloading: Option<String>,
     pub last_error: Option<String>,
     pub upcoming_titles: Vec<String>,
+    pub upcoming_tracks: Vec<UpcomingTrack>,
+}
+
+/// Cleans yt-dlp restricted filenames like `Chhaiyya_Chhaiyya_-_Remix [abc123]` into readable titles.
+pub fn clean_display_title(raw: &str) -> String {
+    let without_id = match raw.rfind(" [") {
+        Some(idx) if raw.ends_with(']') => &raw[..idx],
+        _ => raw,
+    };
+    let spaced = without_id.replace('_', " ");
+    let collapsed: String = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        raw.to_string()
+    } else {
+        collapsed
+    }
 }
 
 /// A decoded & analyzed track produced by the background curator ready to enter the mixer.
@@ -117,15 +144,7 @@ impl RollingDownloaderHandle {
 
         let item = guard.remove(chosen_idx);
         if let Ok(mut st) = self.state.lock() {
-            st.upcoming_titles = guard
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{} ({:.0} BPM, {})",
-                        r.track.metadata.title, r.track.analysis.bpm, r.track.analysis.key
-                    )
-                })
-                .collect();
+            sync_upcoming_state(&mut st, &guard);
         }
         item
     }
@@ -135,16 +154,7 @@ impl RollingDownloaderHandle {
     }
 
     pub fn snapshot(&self) -> PrefetchState {
-        self.state
-            .lock()
-            .map(|g| PrefetchState {
-                target_lookahead: g.target_lookahead,
-                downloaded_total: g.downloaded_total,
-                currently_downloading: g.currently_downloading.clone(),
-                last_error: g.last_error.clone(),
-                upcoming_titles: g.upcoming_titles.clone(),
-            })
-            .unwrap_or_default()
+        self.state.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn stop(&mut self) {
@@ -294,12 +304,38 @@ fn run_prefetch_loop(
     }
 }
 
+fn sync_upcoming_state(st: &mut PrefetchState, buf: &VecDeque<TrackReady>) {
+    st.upcoming_titles = buf
+        .iter()
+        .map(|r| {
+            format!(
+                "{} ({:.0} BPM, {})",
+                clean_display_title(&r.track.metadata.title),
+                r.track.analysis.bpm,
+                r.track.analysis.key
+            )
+        })
+        .collect();
+    st.upcoming_tracks = buf
+        .iter()
+        .map(|r| UpcomingTrack {
+            title: clean_display_title(&r.track.metadata.title),
+            bpm: r.track.analysis.bpm,
+            key: r.track.analysis.key.to_string(),
+            energy: r.track.analysis.energy,
+            duration_secs: r.track.buffer.duration_secs(),
+            source_query: r.source_query.clone(),
+        })
+        .collect();
+}
+
 fn push_ready(
     ready_buffer: &Arc<Mutex<VecDeque<TrackReady>>>,
     state: &Arc<Mutex<PrefetchState>>,
-    track: LoadedTrack,
+    mut track: LoadedTrack,
     source_query: String,
 ) {
+    track.metadata.title = clean_display_title(&track.metadata.title);
     if let Ok(mut buf) = ready_buffer.lock() {
         buf.push_back(TrackReady {
             track,
@@ -307,15 +343,7 @@ fn push_ready(
         });
         if let Ok(mut st) = state.lock() {
             st.downloaded_total += 1;
-            st.upcoming_titles = buf
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{} ({:.0} BPM, {})",
-                        r.track.metadata.title, r.track.analysis.bpm, r.track.analysis.key
-                    )
-                })
-                .collect();
+            sync_upcoming_state(&mut st, &buf);
         }
     }
 }

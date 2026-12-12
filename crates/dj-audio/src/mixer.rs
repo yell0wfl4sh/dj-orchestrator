@@ -2,10 +2,10 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use dj_core::deck::DeckId;
-use dj_core::track::CamelotKey;
+use dj_core::track::{CamelotKey, CueKind};
 
 use crate::deck_player::{AudioDeck, LoadedTrack};
-use crate::dsp::{BandGains, MasterLimiter};
+use crate::dsp::{BandGains, Biquad, MasterLimiter};
 use crate::slicer::TechnoDrumBed;
 use crate::ENGINE_SAMPLE_RATE;
 
@@ -101,7 +101,28 @@ struct ActiveTransition {
     phase: TransitionPhase,
 }
 
-/// Real-time telemetry snapshot for CLI HUD rendering and logging.
+/// Lightweight real-time audio meters for driving hypnotic 60fps visuals.
+#[derive(Debug, Clone)]
+pub struct AudioMeters {
+    pub sub_energy: f32,
+    pub mid_energy: f32,
+    pub high_energy: f32,
+    pub master_rms: f32,
+    pub master_peak: f32,
+    pub waveform: Vec<f32>,
+}
+
+/// Summary of a track sitting inside the mixer engine's ready queue.
+#[derive(Debug, Clone)]
+pub struct QueuedTrackInfo {
+    pub title: String,
+    pub bpm: f32,
+    pub key: CamelotKey,
+    pub duration_secs: f64,
+    pub energy: f32,
+}
+
+/// Real-time telemetry snapshot for CLI HUD and Web UI rendering.
 #[derive(Debug, Clone)]
 pub struct DeckSnapshot {
     pub id: DeckId,
@@ -110,6 +131,8 @@ pub struct DeckSnapshot {
     pub key: Option<CamelotKey>,
     pub position_secs: f64,
     pub duration_secs: f64,
+    pub drop_secs: Option<f64>,
+    pub mix_out_secs: Option<f64>,
     pub playing: bool,
     pub looping: bool,
     pub bands: BandGains,
@@ -121,14 +144,97 @@ pub struct MixerSnapshot {
     pub master_bpm: f32,
     pub bar: u64,
     pub beat_in_bar: u8,
+    pub beat_phase: f32,
+    pub paused: bool,
     pub active_deck: DeckId,
     pub phase: TransitionPhase,
     pub transition_progress: f32,
     pub techno_bed_level: f32,
+    pub techno_bed_intensity: f32,
     pub queued_count: usize,
+    pub queued_tracks: Vec<QueuedTrackInfo>,
     pub tracks_played: usize,
     pub deck_a: DeckSnapshot,
     pub deck_b: DeckSnapshot,
+    pub meters: AudioMeters,
+}
+
+struct LiveMeterTracker {
+    sub_lp: Biquad,
+    high_hp: Biquad,
+    sub_env: f32,
+    mid_env: f32,
+    high_env: f32,
+    rms_env: f32,
+    peak_env: f32,
+    waveform: [f32; 64],
+    wave_pos: usize,
+    sample_counter: u32,
+}
+
+impl LiveMeterTracker {
+    fn new(sr: f32) -> Self {
+        Self {
+            sub_lp: Biquad::lowpass(sr, 150.0, 0.707),
+            high_hp: Biquad::highpass(sr, 3_600.0, 0.707),
+            sub_env: 0.0,
+            mid_env: 0.0,
+            high_env: 0.0,
+            rms_env: 0.0,
+            peak_env: 0.0,
+            waveform: [0.0; 64],
+            wave_pos: 0,
+            sample_counter: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, frame: [f32; 2]) {
+        let mono = (frame[0] + frame[1]) * 0.5;
+        let sub = self.sub_lp.process(frame);
+        let sub_m = ((sub[0] + sub[1]) * 0.5).abs();
+        let high = self.high_hp.process(frame);
+        let high_m = ((high[0] + high[1]) * 0.5).abs();
+        let mid_m = (mono.abs() - sub_m * 0.6 - high_m * 0.5).max(0.0);
+        let peak = frame[0].abs().max(frame[1].abs());
+
+        // Fast attack, smooth club-meter release
+        self.sub_env = smooth_meter(self.sub_env, sub_m * 2.1);
+        self.mid_env = smooth_meter(self.mid_env, mid_m * 2.4);
+        self.high_env = smooth_meter(self.high_env, high_m * 3.5);
+        self.rms_env = smooth_meter(self.rms_env, mono.abs() * 1.9);
+        self.peak_env = smooth_meter(self.peak_env, peak);
+
+        self.sample_counter = self.sample_counter.wrapping_add(1);
+        if self.sample_counter.is_multiple_of(16) {
+            self.waveform[self.wave_pos] = mono.clamp(-1.0, 1.0);
+            self.wave_pos = (self.wave_pos + 1) % self.waveform.len();
+        }
+    }
+
+    fn snapshot(&self) -> AudioMeters {
+        let mut ordered = Vec::with_capacity(self.waveform.len());
+        for i in 0..self.waveform.len() {
+            ordered.push(self.waveform[(self.wave_pos + i) % self.waveform.len()]);
+        }
+        AudioMeters {
+            sub_energy: self.sub_env.clamp(0.0, 1.0),
+            mid_energy: self.mid_env.clamp(0.0, 1.0),
+            high_energy: self.high_env.clamp(0.0, 1.0),
+            master_rms: self.rms_env.clamp(0.0, 1.0),
+            master_peak: self.peak_env.clamp(0.0, 1.0),
+            waveform: ordered,
+        }
+    }
+}
+
+#[inline]
+fn smooth_meter(current: f32, sample: f32) -> f32 {
+    if sample > current {
+        current + (sample - current) * 0.045
+    } else {
+        current * 0.99935
+    }
 }
 
 /// Dual-deck real-time DJ engine performing continuous beat-locked KI/KI + FL transitions.
@@ -143,7 +249,10 @@ pub struct AutoDjEngine {
     total_beats: f64,
     drum_bed: TechnoDrumBed,
     limiter: MasterLimiter,
+    meters: LiveMeterTracker,
     tracks_played: usize,
+    paused: bool,
+    force_mix_now: bool,
     /// Optional cap on how many seconds to play each track before mixing (great for fast demos).
     max_track_play_secs: Option<f64>,
     current_track_started_beat: f64,
@@ -163,7 +272,10 @@ impl AutoDjEngine {
             total_beats: 0.0,
             drum_bed: TechnoDrumBed::new(sr),
             limiter: MasterLimiter::new(sr),
+            meters: LiveMeterTracker::new(sr),
             tracks_played: 0,
+            paused: false,
+            force_mix_now: false,
             max_track_play_secs: None,
             current_track_started_beat: 0.0,
         }
@@ -172,6 +284,35 @@ impl AutoDjEngine {
     /// Limits cruise duration per track before triggering the next overlapping transition.
     pub fn set_max_track_play_secs(&mut self, secs: Option<f64>) {
         self.max_track_play_secs = secs;
+    }
+
+    /// Requests an immediate KI/KI + FL overlapping transition on the very next bar downbeat.
+    pub fn trigger_mix_now(&mut self) {
+        if self.transition.is_none() && !self.queue.is_empty() {
+            self.force_mix_now = true;
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    pub fn toggle_pause(&mut self) -> bool {
+        self.paused = !self.paused;
+        self.paused
+    }
+
+    pub fn set_mix_style(&mut self, style: MixStyleConfig) {
+        self.config = style;
+    }
+
+    pub fn set_techno_bed_intensity(&mut self, intensity: f32) {
+        self.config.techno_bed_intensity = intensity.clamp(0.0, 1.0);
+    }
+
+    /// Clears waiting queued tracks (e.g. when switching moods live) without interrupting playback.
+    pub fn clear_queue(&mut self) {
+        self.queue.clear();
     }
 
     /// Pushes a decoded & analyzed track into the rolling playback queue.
@@ -219,14 +360,29 @@ impl AutoDjEngine {
             master_bpm: self.master_bpm,
             bar,
             beat_in_bar,
+            beat_phase: self.total_beats.fract() as f32,
+            paused: self.paused,
             active_deck: self.active_deck,
             phase,
             transition_progress: progress,
             techno_bed_level: self.drum_bed.level(),
+            techno_bed_intensity: self.config.techno_bed_intensity,
             queued_count: self.queue.len(),
+            queued_tracks: self
+                .queue
+                .iter()
+                .map(|t| QueuedTrackInfo {
+                    title: t.metadata.title.clone(),
+                    bpm: t.analysis.bpm,
+                    key: t.analysis.key,
+                    duration_secs: t.buffer.duration_secs(),
+                    energy: t.analysis.energy,
+                })
+                .collect(),
             tracks_played: self.tracks_played,
             deck_a: snapshot_deck(&self.deck_a),
             deck_b: snapshot_deck(&self.deck_b),
+            meters: self.meters.snapshot(),
         }
     }
 
@@ -254,13 +410,19 @@ impl AutoDjEngine {
     /// Generates one stereo master output frame and advances the beat clock & transition choreography.
     #[inline]
     pub fn next_frame(&mut self) -> [f32; 2] {
+        if self.paused {
+            self.meters.push([0.0, 0.0]);
+            return [0.0, 0.0];
+        }
+
         let beats_per_sample = f64::from(self.master_bpm) / (60.0 * f64::from(ENGINE_SAMPLE_RATE));
         let prev_beat_floor = self.total_beats.floor() as u64;
         self.total_beats += beats_per_sample;
         let curr_beat_floor = self.total_beats.floor() as u64;
         let beat_phase = self.total_beats.fract();
 
-        // Trigger new overlapping transition cleanly on a bar downbeat when MixOut approaches.
+        // Trigger new overlapping transition cleanly on a bar downbeat when MixOut approaches
+        // or when the DJ hits MIX NOW.
         if self.transition.is_none()
             && curr_beat_floor != prev_beat_floor
             && curr_beat_floor.is_multiple_of(4)
@@ -277,7 +439,9 @@ impl AutoDjEngine {
         let bed = self.drum_bed.next_frame(beat_phase, self.master_bpm);
 
         let sum = [a[0] + b[0] + bed[0], a[1] + b[1] + bed[1]];
-        self.limiter.process(sum)
+        let out = self.limiter.process(sum);
+        self.meters.push(out);
+        out
     }
 
     fn maybe_start_transition(&mut self, beat_phase: f64) {
@@ -302,13 +466,15 @@ impl AutoDjEngine {
             played_secs >= cap
         });
 
-        let should_mix = pos >= mix_out
+        let should_mix = self.force_mix_now
+            || pos >= mix_out
             || remaining <= transition_secs + 2.0
             || reached_cap
             || active.is_finished();
         if !should_mix {
             return;
         }
+        self.force_mix_now = false;
 
         let Some(next_track) = self.queue.pop_front() else {
             return;
@@ -515,7 +681,10 @@ fn clamp_bpm_to_window(bpm: f32, window: (f32, f32)) -> f32 {
     while b > window.1 * 1.45 {
         b *= 0.5;
     }
-    b.clamp(window.0, window.1)
+    // Never stretch more than ±10% away from a track's natural tempo so Hindi vocals stay natural
+    // and the beat clock stays strictly phase-locked with the track!
+    let target = b.clamp(window.0, window.1);
+    target.clamp(b * 0.90, b * 1.10)
 }
 
 fn smoothstep(t: f32) -> f32 {
@@ -532,6 +701,8 @@ fn snapshot_deck(deck: &AudioDeck) -> DeckSnapshot {
             key: Some(t.analysis.key),
             position_secs: deck.position_secs(),
             duration_secs: t.buffer.duration_secs(),
+            drop_secs: t.metadata.first_cue(CueKind::Drop).map(|c| c.position_secs),
+            mix_out_secs: Some(t.mix_out_secs()),
             playing: deck.is_playing(),
             looping: deck.is_looping(),
             bands: deck.bands(),
@@ -544,6 +715,8 @@ fn snapshot_deck(deck: &AudioDeck) -> DeckSnapshot {
             key: None,
             position_secs: 0.0,
             duration_secs: 0.0,
+            drop_secs: None,
+            mix_out_secs: None,
             playing: false,
             looping: false,
             bands: BandGains::silent(),
