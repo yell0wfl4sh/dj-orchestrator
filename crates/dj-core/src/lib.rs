@@ -2,6 +2,7 @@ pub mod control;
 pub mod deck;
 pub mod orchestrator;
 pub mod planner;
+pub mod rules;
 pub mod track;
 pub mod transition;
 

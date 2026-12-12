@@ -5,16 +5,27 @@ use dj_core::track::{CamelotKey, CamelotMode, CueKind, CuePoint, TrackId, TrackM
 use crate::dsp::Biquad;
 use crate::AudioBuffer;
 
-/// Full DSP analysis of an audio track used for beat-locked mixing and harmonic selection.
+/// Full DSP analysis of an audio track used for beat-locked mixing, vocal-density pacing,
+/// pick/drop phrase detection, and invisible harmonic/chroma continuity.
 #[derive(Debug, Clone)]
 pub struct TrackAnalysis {
     pub bpm: f32,
     pub first_beat_secs: f64,
     pub key: CamelotKey,
+    /// Normalized 12-pitch-class harmonic fingerprint (`C..B`) for seamless tune continuity.
+    pub chroma: [f32; 12],
+    /// Normalized vocal/lyric prominence (`0.0` = pure percussive groove, `1.0` = lyrics-heavy).
+    pub vocal_density: f32,
     pub energy: f32,
     pub rms_db: f32,
-    /// Linear gain multiplier to normalize loudness to `-11 dBFS` RMS target.
+    /// Linear gain multiplier to normalize loudness to `-11.5 dBFS` RMS target.
     pub auto_gain: f32,
+    /// Bar-aligned optimal entry point skipping dead or slow vocal intros.
+    pub pick_in_secs: f64,
+    /// Bar-aligned main high-impact drop that carries club weight.
+    pub drop_secs: f64,
+    /// Bar-aligned golden exit point after the main hook/drop.
+    pub mix_out_secs: f64,
     pub cues: Vec<CuePoint>,
 }
 
@@ -41,16 +52,58 @@ impl TrackAnalysis {
     }
 }
 
-/// Analyzes BPM, downbeat phase, Camelot key, energy, auto-gain, and cue points directly from PCM.
+/// Cosine similarity (`0.0..=1.0`) between two tracks' normalized 12-bin harmonic chroma fingerprints.
+///
+/// High chroma similarity means both tracks share the same underlying tonal/melodic center,
+/// allowing an almost invisible seamless transition.
+pub fn chroma_similarity(a: &[f32; 12], b: &[f32; 12]) -> f32 {
+    let mut dot = 0.0_f32;
+    let mut na = 0.0_f32;
+    let mut nb = 0.0_f32;
+    for i in 0..12 {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    let denom = (na * nb).sqrt();
+    if denom < 1e-6 {
+        0.5
+    } else {
+        (dot / denom).clamp(0.0, 1.0)
+    }
+}
+
+/// Maps a Camelot key (`1A..12B`) to a fundamental bass/pad frequency (Hz, octave 2: `65–125 Hz`)
+/// for subtle key-locked harmonic bridge pads underneath transitions.
+pub fn camelot_root_hz(key: CamelotKey) -> f32 {
+    // Camelot 1..=12 -> MIDI note index in C2..B2 (36..47)
+    const MAJOR_PC: [u8; 12] = [11, 6, 1, 8, 3, 10, 5, 0, 7, 2, 9, 4]; // 1B=B, 8B=C, 9B=G...
+    const MINOR_PC: [u8; 12] = [8, 3, 10, 5, 0, 7, 2, 9, 4, 11, 6, 1]; // 1A=G#, 8A=A, 9A=E...
+    let idx = (key.number.saturating_sub(1) as usize).min(11);
+    let pc = match key.mode {
+        CamelotMode::B => MAJOR_PC[idx],
+        CamelotMode::A => MINOR_PC[idx],
+    };
+    let midi = 36 + i32::from(pc); // C2..B2
+    440.0 * 2.0_f32.powf((midi - 69) as f32 / 12.0)
+}
+
+/// Analyzes BPM, downbeat phase, Camelot key, chroma fingerprint, vocal density, energy,
+/// auto-gain, and structural Pick/Drop/MixOut cues directly from PCM.
 pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
     if buffer.frames.is_empty() || buffer.sample_rate == 0 {
         return TrackAnalysis {
             bpm: 128.0,
             first_beat_secs: 0.0,
             key: CamelotKey::new(8, CamelotMode::A).expect("valid key"),
+            chroma: [1.0 / 12.0; 12],
+            vocal_density: 0.4,
             energy: 0.5,
             rms_db: -14.0,
             auto_gain: 1.0,
+            pick_in_secs: 0.0,
+            drop_secs: 0.0,
+            mix_out_secs: 0.0,
             cues: Vec::new(),
         };
     }
@@ -58,26 +111,40 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
     let sr = buffer.sample_rate as f32;
     let duration_secs = buffer.duration_secs();
 
-    // Compute mono mix and low-passed kick channel for onset/beat-grid extraction.
+    // Extract 3 frequency-band envelopes:
+    // - kick (`< 180 Hz`): punchy beats & drops
+    // - vocal (`450–3200 Hz`): Hindi vocals & lead melody density
+    // - full-band: overall phrasing & loudness
     let mut low_lp = Biquad::lowpass(sr, 180.0, 0.8);
+    let mut vocal_hp = Biquad::highpass(sr, 450.0, 0.707);
+    let mut vocal_lp = Biquad::lowpass(sr, 3_200.0, 0.707);
+
     let mut rms_sum = 0.0_f64;
     let hop = 512usize;
     let num_frames = buffer.frames.len() / hop;
     let mut kick_env = Vec::with_capacity(num_frames);
+    let mut vocal_env = Vec::with_capacity(num_frames);
     let mut full_env = Vec::with_capacity(num_frames);
 
     for chunk in buffer.frames.chunks_exact(hop) {
         let mut kick_e = 0.0_f32;
+        let mut vocal_e = 0.0_f32;
         let mut full_e = 0.0_f32;
         for &frame in chunk {
             let mono = (frame[0] + frame[1]) * 0.5;
             rms_sum += f64::from(mono) * f64::from(mono);
             full_e += mono * mono;
+
             let low = low_lp.process(frame);
             let low_m = (low[0] + low[1]) * 0.5;
             kick_e += low_m * low_m;
+
+            let voc = vocal_lp.process(vocal_hp.process(frame));
+            let voc_m = (voc[0] + voc[1]) * 0.5;
+            vocal_e += voc_m * voc_m;
         }
         kick_env.push((kick_e / hop as f32).sqrt());
+        vocal_env.push((vocal_e / hop as f32).sqrt());
         full_env.push((full_e / hop as f32).sqrt());
     }
 
@@ -86,6 +153,9 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
     // Target -11.5 dBFS RMS (~0.266 linear) so old Hindi masters match loud modern techno tracks.
     let target_rms = 0.266_f32;
     let auto_gain = (target_rms / rms).clamp(0.45, 2.8);
+
+    // Compute vocal/lyric density from vocal-to-kick energy balance + syllabic modulation.
+    let vocal_density = estimate_vocal_density(&vocal_env, &kick_env, &full_env);
 
     // Positive onset strength function (weighted toward kicks + percussive transients).
     let mut onset = Vec::with_capacity(kick_env.len());
@@ -99,8 +169,18 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
     let env_rate = sr / hop as f32;
     let bpm = estimate_bpm(&onset, env_rate);
     let first_beat_secs = estimate_first_beat(&onset, env_rate, bpm);
-    let key = estimate_camelot_key(buffer);
-    let cues = detect_cues(&full_env, env_rate, bpm, first_beat_secs, duration_secs);
+    let (key, chroma) = estimate_key_and_chroma(buffer);
+
+    let (pick_in_secs, drop_secs, mix_out_secs, cues) = detect_structural_cues(
+        &kick_env,
+        &full_env,
+        &vocal_env,
+        env_rate,
+        bpm,
+        first_beat_secs,
+        duration_secs,
+        vocal_density,
+    );
 
     // Energy score combines RMS loudness, tempo drive, and onset punchiness.
     let loudness_norm = ((rms_db + 26.0) / 18.0).clamp(0.0, 1.0);
@@ -117,11 +197,37 @@ pub fn analyze_buffer(buffer: &AudioBuffer) -> TrackAnalysis {
         bpm,
         first_beat_secs,
         key,
+        chroma,
+        vocal_density,
         energy,
         rms_db,
         auto_gain,
+        pick_in_secs,
+        drop_secs,
+        mix_out_secs,
         cues,
     }
+}
+
+/// Estimates how lyrics/vocal-heavy a track is (`0.0..=1.0`) by comparing vocal-band presence
+/// and speech-rate envelope variance against kick-drum dominance.
+fn estimate_vocal_density(vocal_env: &[f32], kick_env: &[f32], full_env: &[f32]) -> f32 {
+    if vocal_env.len() < 16 {
+        return 0.4;
+    }
+    let mean_voc = vocal_env.iter().sum::<f32>() / vocal_env.len() as f32;
+    let mean_kick = kick_env.iter().sum::<f32>() / kick_env.len() as f32;
+    let mean_full = (full_env.iter().sum::<f32>() / full_env.len() as f32).max(1e-5);
+
+    // Sustained mid-band ratio vs full energy & kick energy
+    let mid_share = (mean_voc / mean_full).clamp(0.0, 1.0);
+    let voc_over_kick = (mean_voc / (mean_voc + mean_kick * 1.15 + 1e-5)).clamp(0.0, 1.0);
+
+    // Measure sustained vocal activity frames (vocal envelope above 65% of its mean)
+    let active_frac =
+        vocal_env.iter().filter(|&&v| v > mean_voc * 0.65).count() as f32 / vocal_env.len() as f32;
+
+    ((mid_share * 0.40 + voc_over_kick * 0.40 + active_frac * 0.20) * 1.15).clamp(0.08, 0.96)
 }
 
 /// Estimates BPM via autocorrelation of the onset envelope, folded into club-friendly range.
@@ -233,13 +339,13 @@ fn estimate_first_beat(onset: &[f32], env_rate: f32, bpm: f32) -> f64 {
     best_phase / f64::from(env_rate)
 }
 
-/// Estimates musical key via Goertzel chromagram + Krumhansl-Schmuckler profiles -> Camelot wheel.
-fn estimate_camelot_key(buffer: &AudioBuffer) -> CamelotKey {
+/// Estimates musical key (Camelot wheel) and normalized 12-bin chroma vector via Goertzel DFT.
+fn estimate_key_and_chroma(buffer: &AudioBuffer) -> (CamelotKey, [f32; 12]) {
     let sr = buffer.sample_rate as f32;
-    let mut chroma = [0.0_f64; 12];
+    let mut chroma_raw = [0.0_f64; 12];
 
-    // Analyze up to 20 seconds from the musical body of the track.
-    let max_samples = (buffer.sample_rate as usize * 20).min(buffer.frames.len());
+    // Analyze up to 24 seconds from the musical body of the track.
+    let max_samples = (buffer.sample_rate as usize * 24).min(buffer.frames.len());
     let start = if buffer.frames.len() > max_samples {
         (buffer.frames.len() - max_samples) / 2
     } else {
@@ -251,8 +357,7 @@ fn estimate_camelot_key(buffer: &AudioBuffer) -> CamelotKey {
 
     let mut pos = 0usize;
     while pos + window <= slice.len() {
-        for (pc, bin) in chroma.iter_mut().enumerate() {
-            // Sum octaves 2..=4 (C2..B4) for robust melodic/harmonic pitch-class energy.
+        for (pc, bin) in chroma_raw.iter_mut().enumerate() {
             let mut pc_energy = 0.0_f64;
             for octave in 2..=4 {
                 let midi = (octave + 1) * 12 + pc as i32;
@@ -264,15 +369,12 @@ fn estimate_camelot_key(buffer: &AudioBuffer) -> CamelotKey {
         pos += step;
     }
 
-    // Krumhansl-Schmuckler tonal profiles (C = 0 .. B = 11).
     const MAJOR_PROFILE: [f64; 12] = [
         6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
     ];
     const MINOR_PROFILE: [f64; 12] = [
         6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
     ];
-
-    // Pitch class (0=C..11=B) to Camelot number for Major (B) and Minor (A).
     const MAJOR_CAMELOT: [u8; 12] = [8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1];
     const MINOR_CAMELOT: [u8; 12] = [5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10];
 
@@ -280,19 +382,31 @@ fn estimate_camelot_key(buffer: &AudioBuffer) -> CamelotKey {
     let mut best_key = CamelotKey::new(8, CamelotMode::A).expect("valid key");
 
     for root in 0..12 {
-        let maj_corr = pearson_rotated(&chroma, &MAJOR_PROFILE, root);
+        let maj_corr = pearson_rotated(&chroma_raw, &MAJOR_PROFILE, root);
         if maj_corr > best_corr {
             best_corr = maj_corr;
             best_key = CamelotKey::new(MAJOR_CAMELOT[root], CamelotMode::B).expect("valid key");
         }
-        let min_corr = pearson_rotated(&chroma, &MINOR_PROFILE, root);
+        let min_corr = pearson_rotated(&chroma_raw, &MINOR_PROFILE, root);
         if min_corr > best_corr {
             best_corr = min_corr;
             best_key = CamelotKey::new(MINOR_CAMELOT[root], CamelotMode::A).expect("valid key");
         }
     }
 
-    best_key
+    // L2-normalize chroma vector for fast cosine similarity comparisons.
+    let norm = chroma_raw
+        .iter()
+        .map(|&v| v * v)
+        .sum::<f64>()
+        .sqrt()
+        .max(1e-9);
+    let mut chroma_norm = [0.0_f32; 12];
+    for i in 0..12 {
+        chroma_norm[i] = (chroma_raw[i] / norm) as f32;
+    }
+
+    (best_key, chroma_norm)
 }
 
 fn goertzel_power(frames: &[[f32; 2]], sample_rate: f32, target_freq: f32) -> f64 {
@@ -337,57 +451,132 @@ fn pearson_rotated(chroma: &[f64; 12], profile: &[f64; 12], root: usize) -> f64 
     }
 }
 
-/// Locates musical cue points aligned to the beat grid (`Intro`, `Drop`, `Breakdown`, `MixOut`).
-fn detect_cues(
+/// Finds high-impact structural cues (`PickIn`, `Drop`, `MixOut`) snapped to 4-bar phrases.
+///
+/// - **Drop**: First major phrase boundary with the sharpest jump in kick + full energy
+///   in the opening 55% of the track (the heavy drop that carries club weight!).
+/// - **PickIn**: 8 bars ahead of `Drop` (or first punchy rhythmic entry bar) so slow/empty
+///   Bollywood intros are skipped cleanly.
+/// - **MixOut**: 16–24 bars after `Drop` (tighter for lyrics-heavy tracks so vocals never drag).
+#[allow(clippy::too_many_arguments)]
+fn detect_structural_cues(
+    kick_env: &[f32],
     full_env: &[f32],
+    _vocal_env: &[f32],
     env_rate: f32,
     bpm: f32,
     first_beat_secs: f64,
     duration_secs: f64,
-) -> Vec<CuePoint> {
-    if full_env.is_empty() || duration_secs < 4.0 {
-        return vec![CuePoint::new("Intro", CueKind::Intro, first_beat_secs)];
+    vocal_density: f32,
+) -> (f64, f64, f64, Vec<CuePoint>) {
+    if full_env.is_empty() || duration_secs < 12.0 {
+        let cues = vec![CuePoint::new("Intro", CueKind::Intro, first_beat_secs)];
+        return (
+            first_beat_secs,
+            first_beat_secs,
+            (duration_secs * 0.65).max(0.0),
+            cues,
+        );
     }
 
     let beat_secs = 60.0 / f64::from(bpm.max(60.0));
     let bar_secs = beat_secs * 4.0;
-    let snap_to_bar = |secs: f64| -> f64 {
-        let bars = ((secs - first_beat_secs) / bar_secs).round().max(0.0);
-        (first_beat_secs + bars * bar_secs).clamp(0.0, (duration_secs - 1.0).max(0.0))
+    let bar_env_len = (bar_secs * f64::from(env_rate)).round().max(4.0) as usize;
+    let first_bar_idx = (first_beat_secs * f64::from(env_rate)).round() as usize;
+
+    // Build per-bar kick & full-band energy profile.
+    let mut bar_kick = Vec::new();
+    let mut bar_full = Vec::new();
+    let mut idx = first_bar_idx;
+    while idx + bar_env_len <= full_env.len() {
+        let k_avg = kick_env[idx..idx + bar_env_len].iter().sum::<f32>() / bar_env_len as f32;
+        let f_avg = full_env[idx..idx + bar_env_len].iter().sum::<f32>() / bar_env_len as f32;
+        bar_kick.push(k_avg);
+        bar_full.push(f_avg);
+        idx += bar_env_len;
+    }
+
+    let num_bars = bar_kick.len();
+    if num_bars < 8 {
+        let mix_out = (duration_secs * 0.65).max(first_beat_secs);
+        let cues = vec![
+            CuePoint::new("Intro", CueKind::Intro, first_beat_secs),
+            CuePoint::new("Drop", CueKind::Drop, first_beat_secs),
+            CuePoint::new("MixOut", CueKind::MixOut, mix_out),
+        ];
+        return (first_beat_secs, first_beat_secs, mix_out, cues);
+    }
+
+    let max_kick = bar_kick.iter().copied().fold(0.0_f32, f32::max).max(1e-5);
+    let max_full = bar_full.iter().copied().fold(0.0_f32, f32::max).max(1e-5);
+
+    // Search the first 55% of bars for the heaviest DROP impact:
+    // combines high 4-bar sustained kick weight + sharp energy surge over the preceding 4 bars!
+    let search_limit = ((num_bars as f32 * 0.55) as usize).clamp(4, num_bars.saturating_sub(4));
+    let mut best_drop_bar = 0usize;
+    let mut best_drop_score = -1.0_f32;
+
+    for b in 0..search_limit {
+        let after_end = (b + 4).min(num_bars);
+        let after_k =
+            bar_kick[b..after_end].iter().sum::<f32>() / (after_end - b) as f32 / max_kick;
+        let after_f =
+            bar_full[b..after_end].iter().sum::<f32>() / (after_end - b) as f32 / max_full;
+
+        let before_start = b.saturating_sub(4);
+        let before_k = if b > before_start {
+            bar_kick[before_start..b].iter().sum::<f32>() / (b - before_start) as f32 / max_kick
+        } else {
+            0.0
+        };
+
+        let surge = (after_k - before_k).max(0.0);
+        // Prefer strong kick weight + sharp drop impact + 4-bar phrase alignment
+        let phrase_bonus = if b.is_multiple_of(4) { 1.12 } else { 1.0 };
+        let score = (after_k * 0.55 + after_f * 0.25 + surge * 0.70) * phrase_bonus;
+        if score > best_drop_score {
+            best_drop_score = score;
+            best_drop_bar = b;
+        }
+    }
+
+    // PickIn: 8 bars before the main Drop (or first bar where kick/groove wakes up above 22% peak),
+    // skipping quiet movie dialogue / slow non-rhythmic intros!
+    let first_groove_bar = (0..=best_drop_bar)
+        .find(|&b| bar_kick[b] > max_kick * 0.28 || bar_full[b] > max_full * 0.30)
+        .unwrap_or(0);
+    let pre_drop_bar = best_drop_bar.saturating_sub(8);
+    let pick_bar = pre_drop_bar.max(first_groove_bar).min(best_drop_bar);
+
+    // MixOut: Ride the Drop & primary chorus, then exit cleanly!
+    // Lyrics-heavy tracks hold ~16-20 bars post-drop; pure instrumental/techno holds ~28-36 bars.
+    let hold_bars: usize = if vocal_density >= 0.50 {
+        18
+    } else if vocal_density >= 0.40 {
+        24
+    } else {
+        32
+    };
+    let mix_out_bar = (best_drop_bar + hold_bars)
+        .min(num_bars.saturating_sub(12))
+        .max(pick_bar + 8)
+        .min(num_bars.saturating_sub(1));
+
+    let bar_to_secs = |b: usize| -> f64 {
+        (first_beat_secs + b as f64 * bar_secs).clamp(0.0, (duration_secs - 1.0).max(0.0))
     };
 
-    let peak_env = full_env.iter().copied().fold(0.0_f32, f32::max).max(1e-5);
+    let pick_in_secs = bar_to_secs(pick_bar);
+    let drop_secs = bar_to_secs(best_drop_bar);
+    let mix_out_secs = bar_to_secs(mix_out_bar);
 
-    // Intro: first audible beat above 12% peak energy.
-    let intro_idx = full_env
-        .iter()
-        .position(|&e| e > peak_env * 0.12)
-        .unwrap_or(0);
-    let intro_secs = snap_to_bar(intro_idx as f64 / f64::from(env_rate));
-
-    // Drop: first strong sustained section (> 65% peak energy).
-    let drop_idx = full_env
-        .iter()
-        .position(|&e| e > peak_env * 0.65)
-        .unwrap_or(intro_idx);
-    let drop_secs = snap_to_bar(drop_idx as f64 / f64::from(env_rate));
-
-    // MixOut: 16 bars before the last audible section (or 72% into the track for smooth club flow).
-    let last_audible_idx = full_env
-        .iter()
-        .rposition(|&e| e > peak_env * 0.18)
-        .unwrap_or(full_env.len().saturating_sub(1));
-    let last_audible_secs = last_audible_idx as f64 / f64::from(env_rate);
-    let desired_mix_out = (last_audible_secs - bar_secs * 16.0)
-        .min(duration_secs * 0.78)
-        .max(intro_secs + bar_secs * 8.0);
-    let mix_out_secs = snap_to_bar(desired_mix_out.min((duration_secs - bar_secs * 4.0).max(0.0)));
-
-    vec![
-        CuePoint::new("Intro", CueKind::Intro, intro_secs),
+    let cues = vec![
+        CuePoint::new("PickIn", CueKind::Intro, pick_in_secs),
         CuePoint::new("Drop", CueKind::Drop, drop_secs),
         CuePoint::new("MixOut", CueKind::MixOut, mix_out_secs),
-    ]
+    ];
+
+    (pick_in_secs, drop_secs, mix_out_secs, cues)
 }
 
 #[cfg(test)]
@@ -396,7 +585,7 @@ mod tests {
     use crate::io::synth_kiki_desi_track;
 
     #[test]
-    fn detects_bpm_of_synthesized_techno_track() {
+    fn detects_bpm_chroma_and_cues_of_synthesized_techno_track() {
         let buf = synth_kiki_desi_track(136.0, 440.0, 20.0, 1);
         let analysis = analyze_buffer(&buf);
         assert!(
@@ -405,6 +594,8 @@ mod tests {
             analysis.bpm
         );
         assert!(analysis.auto_gain > 0.4 && analysis.auto_gain < 3.0);
+        assert!((chroma_similarity(&analysis.chroma, &analysis.chroma) - 1.0).abs() < 1e-4);
+        assert!(analysis.vocal_density > 0.0 && analysis.vocal_density < 1.0);
         assert!(!analysis.cues.is_empty());
     }
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use dj_core::deck::DeckId;
-use dj_core::track::{CueKind, TrackMetadata};
+use dj_core::track::TrackMetadata;
 
 use crate::analysis::TrackAnalysis;
 use crate::dsp::{BandGains, DjFilter, DubDelay, FourBandIsolator};
@@ -18,17 +18,40 @@ pub struct LoadedTrack {
 
 impl LoadedTrack {
     pub fn mix_out_secs(&self) -> f64 {
-        self.metadata
-            .first_cue(CueKind::MixOut)
-            .map(|c| c.position_secs)
-            .unwrap_or_else(|| (self.buffer.duration_secs() * 0.72).max(0.0))
+        self.analysis.mix_out_secs
     }
 
     pub fn intro_secs(&self) -> f64 {
-        self.metadata
-            .first_cue(CueKind::Intro)
-            .map(|c| c.position_secs)
-            .unwrap_or(self.analysis.first_beat_secs)
+        self.analysis.pick_in_secs
+    }
+
+    pub fn drop_secs(&self) -> f64 {
+        self.analysis.drop_secs
+    }
+
+    /// Computes a beat-aligned entry point so that the track's main Drop lands `tease_beats`
+    /// after playback starts (aligning the Drop directly onto the downbeat Bass Swap!).
+    pub fn drop_aligned_entry_secs(&self, tease_beats: f64, skip_slow_intros: bool) -> f64 {
+        let beat_secs = 60.0 / f64::from(self.analysis.bpm.max(60.0));
+        let desired = self.analysis.drop_secs - tease_beats * beat_secs;
+        let floor = if skip_slow_intros {
+            self.analysis.first_beat_secs
+        } else {
+            0.0
+        };
+        let entry = if desired >= floor {
+            desired
+        } else if skip_slow_intros {
+            self.analysis.pick_in_secs
+        } else {
+            self.analysis.first_beat_secs
+        };
+        // Snap cleanly to the track's beat grid so Beat 1 hits dead-on!
+        let beats_from_grid = ((entry - self.analysis.first_beat_secs) / beat_secs)
+            .round()
+            .max(0.0);
+        (self.analysis.first_beat_secs + beats_from_grid * beat_secs)
+            .clamp(0.0, (self.buffer.duration_secs() - 4.0).max(0.0))
     }
 }
 

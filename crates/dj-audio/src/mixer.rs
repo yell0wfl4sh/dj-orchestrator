@@ -2,11 +2,13 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use dj_core::deck::DeckId;
-use dj_core::track::{CamelotKey, CueKind};
+use dj_core::rules::DjRules;
+use dj_core::track::CamelotKey;
 
+use crate::analysis::camelot_root_hz;
 use crate::deck_player::{AudioDeck, LoadedTrack};
 use crate::dsp::{BandGains, Biquad, MasterLimiter};
-use crate::slicer::TechnoDrumBed;
+use crate::slicer::{HarmonicBridgePad, TechnoDrumBed};
 use crate::ENGINE_SAMPLE_RATE;
 
 /// Style preset tuning how the KI/KI + FL mixing engine choreographs transitions.
@@ -20,6 +22,8 @@ pub struct MixStyleConfig {
     pub techno_bed_intensity: f32,
     /// Length in beats of the initial FL beat/kick loop during Phase 2 (`4.0` = 1 bar, `8.0` = 2 bars).
     pub fl_loop_beats: f64,
+    /// Subtle key-locked harmonic bridge pad level underneath transitions (`0.0..=0.6`).
+    pub harmonic_drone_glue: f32,
 }
 
 impl Default for MixStyleConfig {
@@ -33,9 +37,10 @@ impl MixStyleConfig {
     pub fn kiki_desi_techno() -> Self {
         Self {
             transition_bars: 16,
-            bpm_window: (126.0, 142.0),
+            bpm_window: (124.0, 142.0),
             techno_bed_intensity: 0.42,
             fl_loop_beats: 4.0,
+            harmonic_drone_glue: 0.22,
         }
     }
 
@@ -43,35 +48,67 @@ impl MixStyleConfig {
     pub fn hypnotic_extended() -> Self {
         Self {
             transition_bars: 24,
-            bpm_window: (130.0, 144.0),
-            techno_bed_intensity: 0.50,
+            bpm_window: (128.0, 144.0),
+            techno_bed_intensity: 0.48,
             fl_loop_beats: 8.0,
+            harmonic_drone_glue: 0.26,
         }
     }
 
-    /// Warm sunset melodic groove (gentler percussion bed, 118–128 BPM).
+    /// Warm sunset melodic groove (gentler percussion bed, 116–128 BPM).
     pub fn chill_groove() -> Self {
         Self {
             transition_bars: 16,
             bpm_window: (116.0, 128.0),
             techno_bed_intensity: 0.15,
             fl_loop_beats: 4.0,
+            harmonic_drone_glue: 0.28,
+        }
+    }
+
+    /// Applies overrides from user-editable `rules.md`.
+    pub fn with_rules(mut self, rules: &DjRules) -> Self {
+        self.transition_bars = rules.transition_bars;
+        self.bpm_window = (rules.min_bpm, rules.max_bpm);
+        self.techno_bed_intensity = rules.techno_bed_intensity;
+        self.fl_loop_beats = rules.fl_loop_beats;
+        self.harmonic_drone_glue = rules.harmonic_drone_glue;
+        self
+    }
+}
+
+/// High-level transition choreography style selected for the incoming track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionKind {
+    /// Seamless continuous flow: FL beat/kick loop + key-locked harmonic thread + drop-aligned bass swap.
+    SeamlessThread,
+    /// Creative surprise pivot: isolates outgoing vocal/lyric phrase into rhythmic dub echo, then drops into a wildcard/word-linked song!
+    WordplaySurprise,
+}
+
+impl fmt::Display for TransitionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SeamlessThread => f.write_str("SEAMLESS THREAD"),
+            Self::WordplaySurprise => f.write_str("WORDPLAY SURPRISE"),
         }
     }
 }
 
-/// Active phase of a pro 4-stage KI/KI + FL overlapping transition.
+/// Active phase of a pro KI/KI + FL overlapping transition or Wordplay Vocal-Echo Pivot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionPhase {
-    /// Single active deck riding the floor; next track queued & waiting for MixOut.
+    /// Single active deck riding the floor; next track queued & waiting for golden exit window.
     Cruising,
     /// Phase 1: Incoming track enters beat-locked in the background (Sub killed, HPF sweeping down).
     TeaseInBackground,
-    /// Phase 2: FL beat break — outgoing engages kick/groove loop while incoming vocals/melody bloom.
+    /// Phase 2 (Seamless): FL beat break — outgoing engages kick/groove loop while incoming melody blooms.
     FlKickLoopBreak,
-    /// Phase 3: Build tension (loop roll + dub echo) -> instant downbeat Bass/Kick Swap!
+    /// Phase 2 (Wordplay): Outgoing vocals spotlighted into rhythmic dub echo freeze before surprise drop!
+    WordplayVocalEcho,
+    /// Phase 3: Build tension (loop roll / echo suspension) -> instant downbeat Bass/Kick Swap!
     BuildAndBassSwap,
-    /// Phase 4: Incoming owns full sub/kick; outgoing rides out through resonant HPF + dub echo tail.
+    /// Phase 4: Incoming owns full Drop & sub/kick; outgoing rides out through resonant HPF + dub echo tail.
     GhostRideOut,
 }
 
@@ -81,20 +118,33 @@ impl fmt::Display for TransitionPhase {
             Self::Cruising => f.write_str("CRUISING"),
             Self::TeaseInBackground => f.write_str("1/4 TEASE-BG"),
             Self::FlKickLoopBreak => f.write_str("2/4 FL-KICK-LOOP"),
-            Self::BuildAndBassSwap => f.write_str("3/4 BUILD->BASS-SWAP"),
+            Self::WordplayVocalEcho => f.write_str("2/4 VOCAL-ECHO-PIVOT"),
+            Self::BuildAndBassSwap => f.write_str("3/4 BUILD->DROP-SWAP"),
             Self::GhostRideOut => f.write_str("4/4 ECHO-RIDEOUT"),
         }
     }
+}
+
+/// A queued track paired with the curator's transition style & musical rationale.
+#[derive(Debug, Clone)]
+pub struct PlannedQueueItem {
+    pub track: LoadedTrack,
+    pub kind: TransitionKind,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone)]
 struct ActiveTransition {
     from_deck: DeckId,
     to_deck: DeckId,
+    kind: TransitionKind,
+    reason: String,
     start_beat: f64,
     total_beats: f64,
     start_bpm: f32,
     target_bpm: f32,
+    from_root_hz: f32,
+    to_root_hz: f32,
     fl_loop_engaged: bool,
     roll_halved: bool,
     bass_swapped: bool,
@@ -120,6 +170,9 @@ pub struct QueuedTrackInfo {
     pub key: CamelotKey,
     pub duration_secs: f64,
     pub energy: f32,
+    pub vocal_density: f32,
+    pub transition_kind: TransitionKind,
+    pub reason: String,
 }
 
 /// Real-time telemetry snapshot for CLI HUD and Web UI rendering.
@@ -129,8 +182,11 @@ pub struct DeckSnapshot {
     pub title: Option<String>,
     pub bpm: Option<f32>,
     pub key: Option<CamelotKey>,
+    pub vocal_density: f32,
+    pub lyrics_heavy: bool,
     pub position_secs: f64,
     pub duration_secs: f64,
+    pub pick_in_secs: Option<f64>,
     pub drop_secs: Option<f64>,
     pub mix_out_secs: Option<f64>,
     pub playing: bool,
@@ -148,9 +204,14 @@ pub struct MixerSnapshot {
     pub paused: bool,
     pub active_deck: DeckId,
     pub phase: TransitionPhase,
+    pub transition_kind: TransitionKind,
+    pub transition_reason: String,
     pub transition_progress: f32,
+    pub cruise_elapsed_secs: f64,
+    pub cruise_budget_secs: f64,
     pub techno_bed_level: f32,
     pub techno_bed_intensity: f32,
+    pub harmonic_pad_level: f32,
     pub queued_count: usize,
     pub queued_tracks: Vec<QueuedTrackInfo>,
     pub tracks_played: usize,
@@ -198,7 +259,6 @@ impl LiveMeterTracker {
         let mid_m = (mono.abs() - sub_m * 0.6 - high_m * 0.5).max(0.0);
         let peak = frame[0].abs().max(frame[1].abs());
 
-        // Fast attack, smooth club-meter release
         self.sub_env = smooth_meter(self.sub_env, sub_m * 2.1);
         self.mid_env = smooth_meter(self.mid_env, mid_m * 2.4);
         self.high_env = smooth_meter(self.high_env, high_m * 3.5);
@@ -237,59 +297,89 @@ fn smooth_meter(current: f32, sample: f32) -> f32 {
     }
 }
 
-/// Dual-deck real-time DJ engine performing continuous beat-locked KI/KI + FL transitions.
+/// Dual-deck real-time DJ engine honoring `rules.md` for lyrics-aware pacing, drop-aligned pick/drop,
+/// continuous harmonic-thread seamless transitions, and occasional wordplay surprise pivots.
 pub struct AutoDjEngine {
     config: MixStyleConfig,
+    rules: DjRules,
     deck_a: AudioDeck,
     deck_b: AudioDeck,
     active_deck: DeckId,
-    queue: VecDeque<LoadedTrack>,
+    queue: VecDeque<PlannedQueueItem>,
     transition: Option<ActiveTransition>,
+    last_reason: String,
+    last_kind: TransitionKind,
     master_bpm: f32,
     total_beats: f64,
     drum_bed: TechnoDrumBed,
+    bridge_pad: HarmonicBridgePad,
     limiter: MasterLimiter,
     meters: LiveMeterTracker,
     tracks_played: usize,
     paused: bool,
-    force_mix_now: bool,
-    /// Optional cap on how many seconds to play each track before mixing (great for fast demos).
-    max_track_play_secs: Option<f64>,
+    force_mix_now: Option<TransitionKind>,
+    /// Optional explicit CLI override for demo renders.
+    max_track_play_secs_override: Option<f64>,
     current_track_started_beat: f64,
 }
 
 impl AutoDjEngine {
     pub fn new(config: MixStyleConfig) -> Self {
+        Self::with_rules(config, DjRules::default())
+    }
+
+    pub fn with_rules(config: MixStyleConfig, rules: DjRules) -> Self {
         let sr = ENGINE_SAMPLE_RATE as f32;
         Self {
-            config,
+            config: config.with_rules(&rules),
+            rules,
             deck_a: AudioDeck::new(DeckId::A),
             deck_b: AudioDeck::new(DeckId::B),
             active_deck: DeckId::A,
             queue: VecDeque::new(),
             transition: None,
+            last_reason: "Honoring rules.md — waiting for first drop".to_string(),
+            last_kind: TransitionKind::SeamlessThread,
             master_bpm: 132.0,
             total_beats: 0.0,
             drum_bed: TechnoDrumBed::new(sr),
+            bridge_pad: HarmonicBridgePad::new(sr),
             limiter: MasterLimiter::new(sr),
             meters: LiveMeterTracker::new(sr),
             tracks_played: 0,
             paused: false,
-            force_mix_now: false,
-            max_track_play_secs: None,
+            force_mix_now: None,
+            max_track_play_secs_override: None,
             current_track_started_beat: 0.0,
         }
     }
 
-    /// Limits cruise duration per track before triggering the next overlapping transition.
-    pub fn set_max_track_play_secs(&mut self, secs: Option<f64>) {
-        self.max_track_play_secs = secs;
+    /// Hot-reloads user-edited rules from `rules.md` cleanly while playback continues.
+    pub fn apply_rules(&mut self, rules: DjRules) {
+        self.config = self.config.clone().with_rules(&rules);
+        self.rules = rules;
     }
 
-    /// Requests an immediate KI/KI + FL overlapping transition on the very next bar downbeat.
+    pub fn rules(&self) -> &DjRules {
+        &self.rules
+    }
+
+    /// Explicit override for cruise duration per track (useful for short synth demos).
+    pub fn set_max_track_play_secs(&mut self, secs: Option<f64>) {
+        self.max_track_play_secs_override = secs;
+    }
+
+    /// Triggers an immediate Seamless KI/KI + FL overlapping transition on the next bar downbeat.
     pub fn trigger_mix_now(&mut self) {
         if self.transition.is_none() && !self.queue.is_empty() {
-            self.force_mix_now = true;
+            self.force_mix_now = Some(TransitionKind::SeamlessThread);
+        }
+    }
+
+    /// Triggers an immediate Wordplay Vocal-Echo Surprise Pivot on the next bar downbeat!
+    pub fn trigger_surprise_mix_now(&mut self) {
+        if self.transition.is_none() && !self.queue.is_empty() {
+            self.force_mix_now = Some(TransitionKind::WordplaySurprise);
         }
     }
 
@@ -303,11 +393,12 @@ impl AutoDjEngine {
     }
 
     pub fn set_mix_style(&mut self, style: MixStyleConfig) {
-        self.config = style;
+        self.config = style.with_rules(&self.rules);
     }
 
     pub fn set_techno_bed_intensity(&mut self, intensity: f32) {
         self.config.techno_bed_intensity = intensity.clamp(0.0, 1.0);
+        self.rules.techno_bed_intensity = self.config.techno_bed_intensity;
     }
 
     /// Clears waiting queued tracks (e.g. when switching moods live) without interrupting playback.
@@ -315,13 +406,41 @@ impl AutoDjEngine {
         self.queue.clear();
     }
 
-    /// Pushes a decoded & analyzed track into the rolling playback queue.
-    /// If no track is currently playing, immediately starts it on Deck A.
+    /// Enqueues a track with default SeamlessThread transition planning.
     pub fn enqueue_track(&mut self, track: LoadedTrack) {
+        self.enqueue_planned(
+            track,
+            TransitionKind::SeamlessThread,
+            "Harmonic & chroma continuity match".to_string(),
+        );
+    }
+
+    /// Enqueues a track with an explicit transition style and DJ Brain rationale.
+    pub fn enqueue_planned(&mut self, track: LoadedTrack, kind: TransitionKind, reason: String) {
         if self.deck_a.track().is_none() && self.deck_b.track().is_none() {
-            let intro = track.intro_secs();
+            // Skip slow intros on the opener if configured in rules.md!
+            let start = if self.rules.skip_slow_intros {
+                track.intro_secs()
+            } else {
+                track.analysis.first_beat_secs
+            };
             self.master_bpm = clamp_bpm_to_window(track.analysis.bpm, self.config.bpm_window);
-            self.deck_a.load(track, intro);
+            let (_, lyrics_heavy) = self.rules.cruise_budget_secs(track.analysis.vocal_density);
+            self.last_reason = if lyrics_heavy {
+                format!(
+                    "Opener picked @ {:.0}s (Drop {:.0}s) · Lyrics-heavy ({:.0}%) -> tight club exit",
+                    start,
+                    track.drop_secs(),
+                    track.analysis.vocal_density * 100.0
+                )
+            } else {
+                format!(
+                    "Opener picked @ {:.0}s (Drop {:.0}s) · Club groove locked",
+                    start,
+                    track.drop_secs()
+                )
+            };
+            self.deck_a.load(track, start);
             self.deck_a.snap_fader(1.0);
             self.deck_a.set_bands(BandGains::unity());
             self.deck_a.play();
@@ -329,7 +448,11 @@ impl AutoDjEngine {
             self.tracks_played = 1;
             self.current_track_started_beat = self.total_beats;
         } else {
-            self.queue.push_back(track);
+            self.queue.push_back(PlannedQueueItem {
+                track,
+                kind,
+                reason,
+            });
         }
     }
 
@@ -345,16 +468,40 @@ impl AutoDjEngine {
         !self.deck_a.is_playing() && !self.deck_b.is_playing() && self.queue.is_empty()
     }
 
+    /// Returns a clone of the currently active track's analysis + metadata for intelligent next selection.
+    pub fn active_track_copy(&self) -> Option<LoadedTrack> {
+        self.deck_ref(self.active_deck).track().cloned()
+    }
+
+    fn active_cruise_budget_secs(&self) -> (f64, bool) {
+        if let Some(override_secs) = self.max_track_play_secs_override {
+            return (override_secs, false);
+        }
+        let Some(track) = self.deck_ref(self.active_deck).track() else {
+            return (self.rules.max_play_secs, false);
+        };
+        self.rules.cruise_budget_secs(track.analysis.vocal_density)
+    }
+
     pub fn snapshot(&self) -> MixerSnapshot {
         let bar = (self.total_beats / 4.0).floor() as u64 + 1;
         let beat_in_bar = ((self.total_beats.floor() as u64) % 4) as u8 + 1;
-        let (phase, progress) = match &self.transition {
+        let (phase, progress, kind, reason) = match &self.transition {
             Some(tr) => {
                 let p = ((self.total_beats - tr.start_beat) / tr.total_beats).clamp(0.0, 1.0);
-                (tr.phase, p as f32)
+                (tr.phase, p as f32, tr.kind, tr.reason.clone())
             }
-            None => (TransitionPhase::Cruising, 0.0),
+            None => (
+                TransitionPhase::Cruising,
+                0.0,
+                self.last_kind,
+                self.last_reason.clone(),
+            ),
         };
+
+        let (cruise_budget_secs, _) = self.active_cruise_budget_secs();
+        let cruise_elapsed_secs = ((self.total_beats - self.current_track_started_beat).max(0.0))
+            * (60.0 / f64::from(self.master_bpm.max(60.0)));
 
         MixerSnapshot {
             master_bpm: self.master_bpm,
@@ -364,24 +511,32 @@ impl AutoDjEngine {
             paused: self.paused,
             active_deck: self.active_deck,
             phase,
+            transition_kind: kind,
+            transition_reason: reason,
             transition_progress: progress,
+            cruise_elapsed_secs,
+            cruise_budget_secs,
             techno_bed_level: self.drum_bed.level(),
             techno_bed_intensity: self.config.techno_bed_intensity,
+            harmonic_pad_level: self.bridge_pad.level(),
             queued_count: self.queue.len(),
             queued_tracks: self
                 .queue
                 .iter()
-                .map(|t| QueuedTrackInfo {
-                    title: t.metadata.title.clone(),
-                    bpm: t.analysis.bpm,
-                    key: t.analysis.key,
-                    duration_secs: t.buffer.duration_secs(),
-                    energy: t.analysis.energy,
+                .map(|q| QueuedTrackInfo {
+                    title: q.track.metadata.title.clone(),
+                    bpm: q.track.analysis.bpm,
+                    key: q.track.analysis.key,
+                    duration_secs: q.track.buffer.duration_secs(),
+                    energy: q.track.analysis.energy,
+                    vocal_density: q.track.analysis.vocal_density,
+                    transition_kind: q.kind,
+                    reason: q.reason.clone(),
                 })
                 .collect(),
             tracks_played: self.tracks_played,
-            deck_a: snapshot_deck(&self.deck_a),
-            deck_b: snapshot_deck(&self.deck_b),
+            deck_a: snapshot_deck(&self.deck_a, &self.rules),
+            deck_b: snapshot_deck(&self.deck_b, &self.rules),
             meters: self.meters.snapshot(),
         }
     }
@@ -421,8 +576,8 @@ impl AutoDjEngine {
         let curr_beat_floor = self.total_beats.floor() as u64;
         let beat_phase = self.total_beats.fract();
 
-        // Trigger new overlapping transition cleanly on a bar downbeat when MixOut approaches
-        // or when the DJ hits MIX NOW.
+        // Trigger new overlapping transition cleanly on a bar downbeat when golden exit window arrives
+        // or when the DJ hits MIX NOW / SURPRISE.
         if self.transition.is_none()
             && curr_beat_floor != prev_beat_floor
             && curr_beat_floor.is_multiple_of(4)
@@ -430,15 +585,16 @@ impl AutoDjEngine {
             self.maybe_start_transition(beat_phase);
         }
 
-        // Update 4-phase KI/KI + FL transition automation curves.
+        // Update Seamless Thread or Wordplay Surprise choreography.
         self.update_transition();
 
-        // Mix Deck A + Deck B + optional 909 techno percussion bed into master bus.
+        // Mix Deck A + Deck B + 909 Techno Bed + Key-Locked Harmonic Bridge Pad into master bus.
         let a = self.deck_a.next_frame(self.master_bpm);
         let b = self.deck_b.next_frame(self.master_bpm);
         let bed = self.drum_bed.next_frame(beat_phase, self.master_bpm);
+        let pad = self.bridge_pad.next_frame(beat_phase);
 
-        let sum = [a[0] + b[0] + bed[0], a[1] + b[1] + bed[1]];
+        let sum = [a[0] + b[0] + bed[0] + pad[0], a[1] + b[1] + bed[1] + pad[1]];
         let out = self.limiter.process(sum);
         self.meters.push(out);
         out
@@ -449,6 +605,7 @@ impl AutoDjEngine {
             return;
         }
 
+        let (budget_secs, lyrics_heavy) = self.active_cruise_budget_secs();
         let active = self.deck_ref(self.active_deck);
         let Some(current_track) = active.track() else {
             return;
@@ -458,27 +615,36 @@ impl AutoDjEngine {
             f64::from(self.config.transition_bars * 4) * (60.0 / f64::from(self.master_bpm));
         let pos = active.position_secs();
         let remaining = active.remaining_secs();
+        let is_finished = active.is_finished();
         let mix_out = current_track.mix_out_secs();
+        let current_key = current_track.analysis.key;
+        let current_vocal = current_track.analysis.vocal_density;
 
-        let reached_cap = self.max_track_play_secs.is_some_and(|cap| {
-            let played_beats = self.total_beats - self.current_track_started_beat;
-            let played_secs = played_beats * (60.0 / f64::from(self.master_bpm));
-            played_secs >= cap
-        });
+        let played_beats = (self.total_beats - self.current_track_started_beat).max(0.0);
+        let played_secs = played_beats * (60.0 / f64::from(self.master_bpm.max(60.0)));
 
-        let should_mix = self.force_mix_now
-            || pos >= mix_out
+        // Honor rules.md: NEVER drag out a full 5-minute song!
+        // Switch at whichever comes first: golden cruise budget (tighter when lyrics-heavy!),
+        // structural MixOut cue, or near end of track.
+        let hit_budget = played_secs >= budget_secs;
+        let hit_structural_exit = pos >= mix_out && played_secs >= 20.0;
+        let manual_kind = self.force_mix_now.take();
+
+        let should_mix = manual_kind.is_some()
+            || hit_budget
+            || hit_structural_exit
             || remaining <= transition_secs + 2.0
-            || reached_cap
-            || active.is_finished();
+            || is_finished;
         if !should_mix {
             return;
         }
-        self.force_mix_now = false;
 
-        let Some(next_track) = self.queue.pop_front() else {
+        let Some(planned) = self.queue.pop_front() else {
             return;
         };
+
+        let kind = manual_kind.unwrap_or(planned.kind);
+        let next_track = planned.track;
 
         let from_deck = self.active_deck;
         let to_deck = if from_deck == DeckId::A {
@@ -487,31 +653,74 @@ impl AutoDjEngine {
             DeckId::A
         };
 
-        let next_intro = next_track.intro_secs();
+        let bars = match kind {
+            TransitionKind::SeamlessThread => self.config.transition_bars.max(8),
+            TransitionKind::WordplaySurprise => self.rules.wordplay_pivot_bars.clamp(4, 16),
+        };
+        let total_beats = f64::from(bars * 4);
+
+        // Compute Pick-In point so incoming track's DROP hits right on the Bass Swap downbeat!
+        // In SeamlessThread, Bass Swap lands at 75% progress (e.g. Bar 13 of 16 -> 12 bars tease).
+        // In WordplaySurprise, Surprise Drop lands at 75% progress (e.g. Bar 7 of 8 -> 6 bars echo hold).
+        let beats_to_swap = total_beats * 0.75;
+        let next_entry = if self.rules.align_incoming_drop_to_bass_swap {
+            next_track.drop_aligned_entry_secs(beats_to_swap, self.rules.skip_slow_intros)
+        } else if self.rules.skip_slow_intros {
+            next_track.intro_secs()
+        } else {
+            next_track.analysis.first_beat_secs
+        };
+
         let target_bpm = clamp_bpm_to_window(next_track.analysis.bpm, self.config.bpm_window);
+        let from_root_hz = camelot_root_hz(current_key);
+        let to_root_hz = camelot_root_hz(next_track.analysis.key);
+
+        let trigger_note = if manual_kind.is_some() {
+            "Manual trigger".to_string()
+        } else if hit_budget && lyrics_heavy {
+            format!(
+                "Lyrics-heavy ({:.0}%) -> early exit @ {:.0}s",
+                current_vocal * 100.0,
+                played_secs
+            )
+        } else if hit_budget {
+            format!("Club pacing limit ({:.0}s)", budget_secs)
+        } else {
+            "Phrase MixOut cue".to_string()
+        };
+        let reason = format!(
+            "{trigger_note} · {} · Drop-synced @ {:.0}s",
+            planned.reason, next_entry
+        );
 
         let incoming = self.deck_mut(to_deck);
-        incoming.load(next_track, next_intro);
+        incoming.load(next_track, next_entry);
         incoming.align_to_beat_phase(beat_phase);
         incoming.snap_fader(0.0);
-        // Enter in the background: Sub/Kick completely killed so kicks NEVER clash!
         incoming.set_bands(BandGains {
             sub: 0.0,
             low_mid: 0.25,
-            mid: 0.20,
+            mid: 0.18,
             high: 0.35,
         });
-        incoming.set_filter(0.55);
+        incoming.set_filter(0.58);
         incoming.play();
 
         self.tracks_played += 1;
+        self.last_kind = kind;
+        self.last_reason = reason.clone();
+
         self.transition = Some(ActiveTransition {
             from_deck,
             to_deck,
+            kind,
+            reason,
             start_beat: self.total_beats,
-            total_beats: f64::from(self.config.transition_bars.max(8) * 4),
+            total_beats,
             start_bpm: self.master_bpm,
             target_bpm,
+            from_root_hz,
+            to_root_hz,
             fl_loop_engaged: false,
             roll_halved: false,
             bass_swapped: false,
@@ -522,6 +731,7 @@ impl AutoDjEngine {
     fn update_transition(&mut self) {
         let Some(mut tr) = self.transition.take() else {
             self.drum_bed.set_level(0.0);
+            self.bridge_pad.set_target(110.0, 0.0);
             return;
         };
 
@@ -530,14 +740,53 @@ impl AutoDjEngine {
 
         // Smooth DJ pitch-fader tempo glide from outgoing BPM toward incoming BPM.
         self.master_bpm = tr.start_bpm + (tr.target_bpm - tr.start_bpm) * smoothstep(p);
+        let pad_hz = tr.from_root_hz + (tr.to_root_hz - tr.from_root_hz) * smoothstep(p);
+        let pad_max = self.config.harmonic_drone_glue;
 
+        match tr.kind {
+            TransitionKind::SeamlessThread => {
+                self.update_seamless_transition(&mut tr, p, pad_hz, pad_max)
+            }
+            TransitionKind::WordplaySurprise => {
+                self.update_wordplay_transition(&mut tr, p, pad_hz, pad_max);
+            }
+        }
+
+        if p >= 1.0 {
+            let master_bpm = self.master_bpm;
+            let out_deck = self.deck_mut(tr.from_deck);
+            out_deck.set_fader(0.0);
+            out_deck.set_delay(0.0, 0.35, master_bpm);
+            out_deck.stop();
+
+            let in_deck = self.deck_mut(tr.to_deck);
+            in_deck.set_fader(1.0);
+            in_deck.set_bands(BandGains::unity());
+            in_deck.set_filter(0.0);
+
+            self.active_deck = tr.to_deck;
+            self.drum_bed.set_level(0.0);
+            self.bridge_pad.set_target(pad_hz, 0.0);
+            return;
+        }
+
+        self.transition = Some(tr);
+    }
+
+    /// Seamless KI/KI + FL 4-phase overlapping transition with continuous harmonic bridge pad.
+    fn update_seamless_transition(
+        &mut self,
+        tr: &mut ActiveTransition,
+        p: f32,
+        pad_hz: f32,
+        pad_max: f32,
+    ) {
         let fl_beats = self.config.fl_loop_beats;
         let bed_max = self.config.techno_bed_intensity;
         let master_bpm = self.master_bpm;
 
         if p < 0.375 {
-            // PHASE 1 (Bars 1..6): TEASE IN BACKGROUND
-            // Outgoing plays full energy; incoming blooms softly in the background with ZERO sub.
+            // PHASE 1: TEASE IN BACKGROUND + HARMONIC THREAD SWELL
             tr.phase = TransitionPhase::TeaseInBackground;
             let t = p / 0.375;
 
@@ -551,15 +800,16 @@ impl AutoDjEngine {
             in_deck.set_bands(BandGains {
                 sub: 0.0,
                 low_mid: 0.25 + 0.35 * t,
-                mid: 0.20 + 0.45 * t,
+                mid: 0.18 + 0.44 * t,
                 high: 0.35 + 0.45 * t,
             });
-            in_deck.set_filter(0.55 - 0.35 * t);
+            in_deck.set_filter(0.58 - 0.38 * t);
+
             self.drum_bed.set_level(bed_max * 0.25 * t);
+            self.bridge_pad
+                .set_target(pad_hz, pad_max * (0.35 + 0.65 * t));
         } else if p < 0.625 {
-            // PHASE 2 (Bars 7..10): FL BEAT BREAK & KICK LOOP HOLD
-            // Outgoing engages a beat-locked FL loop keeping kicks/beats pumping while stripping vocals,
-            // letting the incoming Hindi/techno melody & vocals take center stage!
+            // PHASE 2: FL BEAT BREAK & KICK LOOP HOLD (carve outgoing lyrics, keep groove + pad alive!)
             tr.phase = TransitionPhase::FlKickLoopBreak;
             let t = (p - 0.375) / 0.25;
 
@@ -574,7 +824,7 @@ impl AutoDjEngine {
             out_deck.set_bands(BandGains {
                 sub: 1.0,
                 low_mid: 0.85 - 0.25 * t,
-                mid: 0.65 - 0.45 * t, // carve space for incoming vocals!
+                mid: 0.55 - 0.42 * t, // strongly carve outgoing vocals so lyrics NEVER clash!
                 high: 0.80 - 0.25 * t,
             });
             out_deck.set_delay(0.15 + 0.20 * t, 0.48, master_bpm);
@@ -582,17 +832,17 @@ impl AutoDjEngine {
             let in_deck = self.deck_mut(tr.to_deck);
             in_deck.set_fader(0.80 + 0.20 * t);
             in_deck.set_bands(BandGains {
-                sub: 0.0, // still zero sub until the downbeat swap!
+                sub: 0.0,
                 low_mid: 0.60 + 0.30 * t,
-                mid: 0.65 + 0.30 * t,
+                mid: 0.62 + 0.33 * t,
                 high: 0.80 + 0.20 * t,
             });
             in_deck.set_filter(0.20 * (1.0 - t));
 
-            // Reinforce with driving 909 techno kick/hat groove so energy never dips!
             self.drum_bed.set_level(bed_max * (0.25 + 0.75 * t));
+            self.bridge_pad.set_target(pad_hz, pad_max);
         } else if p < 0.75 {
-            // PHASE 3 (Bars 11..12): KI/KI TENSION BUILD -> HALVED FL LOOP ROLL -> BASS SWAP!
+            // PHASE 3: TENSION BUILD -> HALVED FL LOOP ROLL -> DROP-ALIGNED BASS SWAP
             tr.phase = TransitionPhase::BuildAndBassSwap;
             let t = (p - 0.625) / 0.125;
 
@@ -605,7 +855,7 @@ impl AutoDjEngine {
             out_deck.set_bands(BandGains {
                 sub: 1.0 - 0.25 * t,
                 low_mid: 0.60 - 0.25 * t,
-                mid: 0.20,
+                mid: 0.14,
                 high: 0.55,
             });
             out_deck.set_filter(0.10 + 0.30 * t);
@@ -620,14 +870,16 @@ impl AutoDjEngine {
                 high: 1.0,
             });
             in_deck.set_filter(0.0);
+
             self.drum_bed.set_level(bed_max);
-        } else if p < 1.0 {
-            // PHASE 4 (Bars 13..16): DOWNBEAT BASS SWAP & GHOST ECHO RIDE-OUT
+            self.bridge_pad
+                .set_target(pad_hz, pad_max * (1.0 - 0.25 * t));
+        } else {
+            // PHASE 4: DOWNBEAT BASS SWAP (INCOMING DROP LANDS HERE!) & GHOST ECHO RIDE-OUT
             tr.phase = TransitionPhase::GhostRideOut;
             let t = (p - 0.75) / 0.25;
 
             if !tr.bass_swapped {
-                // Exact downbeat bass swap: incoming slams full sub/kick, outgoing cuts sub immediately!
                 tr.bass_swapped = true;
                 self.active_deck = tr.to_deck;
                 self.current_track_started_beat = self.total_beats;
@@ -643,33 +895,115 @@ impl AutoDjEngine {
             out_deck.set_bands(BandGains {
                 sub: 0.0,
                 low_mid: 0.20 * (1.0 - t),
-                mid: 0.25 * (1.0 - t),
+                mid: 0.22 * (1.0 - t),
                 high: 0.55 * (1.0 - t),
             });
             out_deck.set_filter(0.45 + 0.45 * t);
             out_deck.set_delay(0.55 * (1.0 - t), 0.62 * (1.0 - t * 0.5), master_bpm);
             out_deck.set_fader((1.0 - t).powf(1.4));
 
-            // Fade 909 drum bed out cleanly as incoming track's kick takes full ownership.
             self.drum_bed.set_level(bed_max * (1.0 - t));
-        } else {
-            // TRANSITION COMPLETE
+            self.bridge_pad
+                .set_target(pad_hz, pad_max * 0.75 * (1.0 - t));
+        }
+    }
+
+    /// Creative Wordplay / Vocal-Hook Surprise Pivot:
+    /// Spotlights outgoing Hindi vocals into a rhythmic dub echo freeze, suspends the bass,
+    /// then SLAMS directly into the surprise track's Drop on the downbeat!
+    fn update_wordplay_transition(
+        &mut self,
+        tr: &mut ActiveTransition,
+        p: f32,
+        pad_hz: f32,
+        pad_max: f32,
+    ) {
+        let bed_max = self.config.techno_bed_intensity;
+        let master_bpm = self.master_bpm;
+
+        if p < 0.50 {
+            // PHASE 1-2: SPOTLIGHT OUTGOING LYRIC PHRASE INTO DUB ECHO + HPF ROLL-OFF
+            tr.phase = TransitionPhase::WordplayVocalEcho;
+            let t = p / 0.50;
+
             let out_deck = self.deck_mut(tr.from_deck);
-            out_deck.set_fader(0.0);
-            out_deck.set_delay(0.0, 0.35, master_bpm);
-            out_deck.stop();
+            out_deck.set_fader(1.0);
+            out_deck.set_bands(BandGains {
+                sub: (1.0 - t * 1.4).max(0.0), // strip kick so the lyric word stands out!
+                low_mid: 0.80 - 0.35 * t,
+                mid: 1.0 + 0.22 * t, // spotlight the vocal hook!
+                high: 0.90,
+            });
+            out_deck.set_filter(0.18 + 0.28 * t);
+            out_deck.set_delay(0.35 + 0.45 * t, 0.68, master_bpm);
+
+            // Surprise track whispers subtly in the shadows until the drop
+            let in_deck = self.deck_mut(tr.to_deck);
+            in_deck.set_fader(0.18 + 0.35 * t);
+            in_deck.set_bands(BandGains {
+                sub: 0.0,
+                low_mid: 0.20,
+                mid: 0.25 + 0.25 * t,
+                high: 0.45 + 0.35 * t,
+            });
+            in_deck.set_filter(0.68 - 0.25 * t);
+
+            self.drum_bed.set_level(bed_max * 0.35 * (1.0 - 0.5 * t));
+            self.bridge_pad.set_target(pad_hz, pad_max * 0.85);
+        } else if p < 0.75 {
+            // PHASE 3: VOCAL ECHO FREEZE SUSPENSION -> TENSION BEFORE SURPRISE DROP!
+            tr.phase = TransitionPhase::BuildAndBassSwap;
+            let t = (p - 0.50) / 0.25;
+
+            let out_deck = self.deck_mut(tr.from_deck);
+            // Pull outgoing dry fader down so ONLY the rhythmic echoed Hindi word rings out!
+            out_deck.set_fader((1.0 - t * 1.6).max(0.0));
+            out_deck.set_bands(BandGains {
+                sub: 0.0,
+                low_mid: 0.25,
+                mid: 1.15,
+                high: 0.75,
+            });
+            out_deck.set_filter(0.50 + 0.25 * t);
+            out_deck.set_delay(0.75 * (1.0 - t), 0.72, master_bpm);
+
+            let in_deck = self.deck_mut(tr.to_deck);
+            in_deck.set_fader(0.55 + 0.45 * t);
+            in_deck.set_bands(BandGains {
+                sub: 0.0,
+                low_mid: 0.55 + 0.40 * t,
+                mid: 0.65 + 0.35 * t,
+                high: 0.85 + 0.15 * t,
+            });
+            in_deck.set_filter(0.42 * (1.0 - t));
+
+            self.drum_bed.set_level(bed_max * (0.20 + 0.55 * t));
+            self.bridge_pad.set_target(pad_hz, pad_max * 1.1);
+        } else {
+            // PHASE 4: HARD SURPRISE DROP IMPACT!
+            tr.phase = TransitionPhase::GhostRideOut;
+            let t = (p - 0.75) / 0.25;
+
+            if !tr.bass_swapped {
+                tr.bass_swapped = true;
+                self.active_deck = tr.to_deck;
+                self.current_track_started_beat = self.total_beats;
+            }
 
             let in_deck = self.deck_mut(tr.to_deck);
             in_deck.set_fader(1.0);
             in_deck.set_bands(BandGains::unity());
             in_deck.set_filter(0.0);
+            in_deck.set_delay(0.0, 0.30, master_bpm);
 
-            self.active_deck = tr.to_deck;
-            self.drum_bed.set_level(0.0);
-            return;
+            let out_deck = self.deck_mut(tr.from_deck);
+            out_deck.set_fader(0.0);
+            out_deck.set_delay(0.0, 0.48 * (1.0 - t), master_bpm);
+
+            self.drum_bed.set_level(bed_max * 0.4 * (1.0 - t));
+            self.bridge_pad
+                .set_target(pad_hz, pad_max * 0.5 * (1.0 - t));
         }
-
-        self.transition = Some(tr);
     }
 }
 
@@ -681,8 +1015,6 @@ fn clamp_bpm_to_window(bpm: f32, window: (f32, f32)) -> f32 {
     while b > window.1 * 1.45 {
         b *= 0.5;
     }
-    // Never stretch more than ±10% away from a track's natural tempo so Hindi vocals stay natural
-    // and the beat clock stays strictly phase-locked with the track!
     let target = b.clamp(window.0, window.1);
     target.clamp(b * 0.90, b * 1.10)
 }
@@ -692,17 +1024,20 @@ fn smoothstep(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-fn snapshot_deck(deck: &AudioDeck) -> DeckSnapshot {
+fn snapshot_deck(deck: &AudioDeck, rules: &DjRules) -> DeckSnapshot {
     match deck.track() {
         Some(t) => DeckSnapshot {
             id: deck.id,
             title: Some(t.metadata.title.clone()),
             bpm: Some(t.analysis.bpm),
             key: Some(t.analysis.key),
+            vocal_density: t.analysis.vocal_density,
+            lyrics_heavy: t.analysis.vocal_density >= rules.vocal_density_threshold,
             position_secs: deck.position_secs(),
             duration_secs: t.buffer.duration_secs(),
-            drop_secs: t.metadata.first_cue(CueKind::Drop).map(|c| c.position_secs),
-            mix_out_secs: Some(t.mix_out_secs()),
+            pick_in_secs: Some(t.analysis.pick_in_secs),
+            drop_secs: Some(t.analysis.drop_secs),
+            mix_out_secs: Some(t.analysis.mix_out_secs),
             playing: deck.is_playing(),
             looping: deck.is_looping(),
             bands: deck.bands(),
@@ -713,8 +1048,11 @@ fn snapshot_deck(deck: &AudioDeck) -> DeckSnapshot {
             title: None,
             bpm: None,
             key: None,
+            vocal_density: 0.0,
+            lyrics_heavy: false,
             position_secs: 0.0,
             duration_secs: 0.0,
+            pick_in_secs: None,
             drop_secs: None,
             mix_out_secs: None,
             playing: false,
@@ -760,7 +1098,6 @@ mod tests {
         let mut max_peak = 0.0_f32;
         let mut block = vec![[0.0_f32; 2]; 2048];
 
-        // Render ~38 seconds of audio
         for _ in 0..820 {
             engine.process_block(&mut block);
             for &[l, r] in &block {
@@ -781,6 +1118,51 @@ mod tests {
             max_peak <= 0.96,
             "master limiter must prevent clipping, peak={max_peak}"
         );
+        assert_eq!(engine.tracks_played(), 2);
+    }
+
+    #[test]
+    fn executes_wordplay_surprise_vocal_echo_pivot() {
+        let mut engine = AutoDjEngine::new(MixStyleConfig::kiki_desi_techno());
+        engine.set_max_track_play_secs(Some(2.0));
+
+        let buf1 = synth_kiki_desi_track(132.0, 220.0, 22.0, 1);
+        let a1 = analyze_buffer(&buf1);
+        let m1 = a1.into_metadata("t1", "Aaj Ki Raat", "DJ", "synth://1", buf1.duration_secs());
+        engine.enqueue_track(LoadedTrack {
+            metadata: m1,
+            analysis: a1,
+            buffer: Arc::new(buf1),
+        });
+
+        let buf2 = synth_kiki_desi_track(136.0, 293.66, 22.0, 2);
+        let a2 = analyze_buffer(&buf2);
+        let m2 = a2.into_metadata(
+            "t2",
+            "Raat Baaki Acid",
+            "DJ",
+            "synth://2",
+            buf2.duration_secs(),
+        );
+        engine.enqueue_planned(
+            LoadedTrack {
+                metadata: m2,
+                analysis: a2,
+                buffer: Arc::new(buf2),
+            },
+            TransitionKind::WordplaySurprise,
+            "Wordplay hook 'raat'".to_string(),
+        );
+
+        let mut saw_vocal_echo = false;
+        let mut block = vec![[0.0_f32; 2]; 2048];
+        for _ in 0..450 {
+            engine.process_block(&mut block);
+            if engine.snapshot().phase == TransitionPhase::WordplayVocalEcho {
+                saw_vocal_echo = true;
+            }
+        }
+        assert!(saw_vocal_echo, "should enter WordplayVocalEcho phase");
         assert_eq!(engine.tracks_played(), 2);
     }
 }

@@ -1,6 +1,14 @@
 # dj-orchestrator
 
-A real-time **AI DJ & KI/KI-inspired techno beat-mixing engine** written in Rust — built to mix **Indian / Hindi (and occasional regional & underground techno)** tracks with pro club-grade overlapping transitions, FL-Studio-style beat/kick loops, 4-band frequency isolation, and a rolling 5-song mood-based background downloader.
+A real-time **AI DJ & KI/KI-inspired techno beat-mixing engine** written in Rust — built to mix **Indian / Hindi (and occasional regional & underground techno)** tracks with **editable, hot-reloaded `rules.md`**, lyrics-heavy early switching, drop-aligned Pick & Drop phrasing, continuous harmonic-thread seamless blends, occasional Wordplay / Vocal-Echo Surprise Pivots, a 60fps hypnotic Web UI, and a rolling 5-song mood downloader.
+
+## Customizable DJ Rulebook (`rules.md`)
+
+All DJ style & pacing instincts live cleanly in [rules.md](rules.md) and **hot-reload live every ~2 seconds** while music plays:
+- **Never play whole 5-minute songs:** Caps cruise time (`max_play_secs`) and automatically switches even earlier (`lyrics_heavy_max_secs`) when DSP `vocal_density` detects a lyrics-heavy Hindi track.
+- **Pick & Drop with weight:** Skips slow intros (`skip_slow_intros`) and calculates incoming entry so the incoming track's **Drop** slams right onto the downbeat **Bass Swap** (`align_incoming_drop_to_bass_swap`).
+- **Invisible seamless continuity:** Matches tracks using **12-bin Chroma fingerprint similarity + Camelot key + BPM**, while weaving a subtle sidechain-pumping key-locked **Harmonic Bridge Pad** + FL beat/kick loop + 909 pulse underneath the transition so it sounds like one evolving track.
+- **Occasional Wordplay / Vocal-Echo Surprise Pivot:** Uses shared lyric/title hook words or timed wildcard pivots (`wordplay_surprise_chance`) to spotlight outgoing vocals into a rhythmic dub-echo freeze, then SLAM unexpectedly into a surprise track's Drop!
 
 ## How the Mixing Engine Works
 

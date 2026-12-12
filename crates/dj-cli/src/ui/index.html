@@ -257,6 +257,31 @@
     background: rgba(255, 174, 52, 0.24);
     box-shadow: 0 0 18px rgba(255, 174, 52, 0.32);
   }
+  .btn-surprise {
+    border-color: rgba(232, 56, 255, 0.58);
+    color: #f49bff;
+    background: rgba(232, 56, 255, 0.14);
+  }
+  .btn-surprise:hover {
+    background: rgba(232, 56, 255, 0.28);
+    box-shadow: 0 0 18px rgba(232, 56, 255, 0.38);
+  }
+  .tag-lyrics {
+    background: rgba(255, 59, 107, 0.18);
+    color: #ff7fa0;
+    border: 1px solid rgba(255, 59, 107, 0.45);
+  }
+  .brain-line {
+    margin-top: 6px;
+    font-size: 11px;
+    color: rgba(184, 255, 44, 0.88);
+    letter-spacing: 0.06em;
+  }
+  .rules-chip {
+    font-size: 10px;
+    color: var(--muted);
+    letter-spacing: 0.06em;
+  }
   .btn-zen.active {
     border-color: var(--accent2);
     color: var(--accent2);
@@ -724,7 +749,8 @@
       </div>
 
       <div class="controls">
-        <button id="btnMix" class="btn btn-mix zen-hide" title="Trigger KI/KI + FL transition on next bar downbeat">Mix Now</button>
+        <button id="btnMix" class="btn btn-mix zen-hide" title="Trigger Seamless FL + Drop-Synced transition (M)">Mix Now</button>
+        <button id="btnSurprise" class="btn btn-surprise zen-hide" title="Trigger Wordplay Vocal-Echo Surprise Pivot (S)">Surprise</button>
         <button id="btnPause" class="btn zen-hide">Pause</button>
         <label class="bed-control zen-hide" title="909 Techno Percussion Bed intensity during FL breaks">
           909 BED
@@ -740,12 +766,13 @@
         <div id="npEyebrow" class="np-eyebrow">ON AIR • DECK A</div>
         <div id="npTitle" class="np-title">Connecting to live booth...</div>
         <div id="npMeta" class="np-meta">Waiting for audio stream</div>
+        <div id="brainLine" class="brain-line">Honoring rules.md...</div>
       </div>
 
       <div class="choreo-ribbon" id="choreoRibbon">
         <div class="stage-step" id="st-tease">1 • TEASE BG</div>
         <div class="stage-step" id="st-loop">2 • FL KICK LOOP</div>
-        <div class="stage-step" id="st-swap">3 • BASS SWAP</div>
+        <div class="stage-step" id="st-swap">3 • DROP SWAP</div>
         <div class="stage-step" id="st-ride">4 • ECHO RIDE</div>
       </div>
     </section>
@@ -758,6 +785,7 @@
             <span class="deck-badge">DECK A</span>
             <span id="aOnAir" class="tag tag-onair" style="display:none;">ON AIR</span>
             <span id="aLoop" class="tag tag-loop" style="display:none;">FL LOOP</span>
+            <span id="aLyrics" class="tag tag-lyrics" style="display:none;">LYRICS-HEAVY</span>
             <span id="aKey" class="tag tag-key">--</span>
           </div>
           <div class="deck-stats">
@@ -786,6 +814,7 @@
             <span class="deck-badge">DECK B</span>
             <span id="bOnAir" class="tag tag-onair" style="display:none;">ON AIR</span>
             <span id="bLoop" class="tag tag-loop" style="display:none;">FL LOOP</span>
+            <span id="bLyrics" class="tag tag-lyrics" style="display:none;">LYRICS-HEAVY</span>
             <span id="bKey" class="tag tag-key">--</span>
           </div>
           <div class="deck-stats">
@@ -812,7 +841,10 @@
     <!-- ROLLING 5-SONG QUEUE + MOOD CONTROLS -->
     <section class="queue-panel zen-hide">
       <div class="queue-header">
-        <span id="queueTitle" class="queue-title">UP NEXT — ROLLING 5-SONG MOOD QUEUE</span>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <span id="queueTitle" class="queue-title">UP NEXT — ROLLING 5-SONG MOOD QUEUE</span>
+          <span id="rulesChip" class="rules-chip">rules.md</span>
+        </div>
         <div id="fetchingPill" class="fetching-pill" style="display:none;">
           <span class="spinner"></span>
           <span id="fetchingText">Fetching...</span>
@@ -890,6 +922,11 @@
 
     document.getElementById(`${prefix}OnAir`).style.display = isMaster ? 'inline-block' : 'none';
     document.getElementById(`${prefix}Loop`).style.display = deck.looping ? 'inline-block' : 'none';
+    const lyrEl = document.getElementById(`${prefix}Lyrics`);
+    lyrEl.style.display = deck.lyrics_heavy ? 'inline-block' : 'none';
+    if (deck.lyrics_heavy) {
+      lyrEl.textContent = `VOCAL ${Math.round(deck.vocal_density * 100)}%`;
+    }
     const keyEl = document.getElementById(`${prefix}Key`);
     keyEl.textContent = deck.key || '--';
     keyEl.style.borderColor = `hsla(${hue}, 90%, 65%, 0.65)`;
@@ -982,23 +1019,28 @@
     secondaryHue += ((targetSec - secondaryHue + 540) % 360 - 180) * 0.08;
 
     document.getElementById('npEyebrow').textContent = isMixing
-      ? `MIXING LIVE • ${s.phase} • 909 BED ${Math.round(s.techno_bed_level * 100)}%`
+      ? `${s.transition_kind} • ${s.phase} • PAD ${Math.round((s.harmonic_pad_level || 0) * 100)}% • 909 ${Math.round(s.techno_bed_level * 100)}%`
       : `ON AIR • ${s.active_deck.toUpperCase()} • TRACK #${s.tracks_played}`;
     document.getElementById('npTitle').textContent = activeDeck.title || 'Loading first track...';
 
-    const rem = Math.max(0, (activeDeck.mix_out_secs ?? activeDeck.duration_secs) - activeDeck.position_secs);
+    const budgetRem = Math.max(0, (s.cruise_budget_secs || 60) - (s.cruise_elapsed_secs || 0));
     document.getElementById('npMeta').textContent = isMixing && otherDeck.title
       ? `Blending with → ${otherDeck.title}`
-      : `${activeDeck.key || '--'} • Next mix in ~${fmtTime(rem)} • ${s.mood_description}`;
+      : `${activeDeck.key || '--'} • Next intelligent mix in ~${fmtTime(budgetRem)} (${activeDeck.lyrics_heavy ? 'lyrics-heavy short window' : 'club pacing'})`;
+    document.getElementById('brainLine').textContent = s.transition_reason || 'Honoring rules.md';
+    document.getElementById('rulesChip').textContent = s.rules_summary || 'rules.md';
 
     // 4-Stage Choreography Ribbon
+    const isWordplay = s.transition_kind === 'WORDPLAY SURPRISE' || s.phase_code === 'WORDPLAY';
+    document.getElementById('st-loop').textContent = isWordplay ? '2 • VOCAL ECHO PIVOT' : '2 • FL KICK LOOP';
+    document.getElementById('st-swap').textContent = isWordplay ? '3 • SURPRISE DROP' : '3 • DROP SWAP';
     const stages = [
       ['st-tease', 'TEASE', 1],
-      ['st-loop', 'FL_LOOP', 2],
+      ['st-loop', isWordplay ? 'WORDPLAY' : 'FL_LOOP', 2],
       ['st-swap', 'BASS_SWAP', 3],
       ['st-ride', 'ECHO_RIDE', 4]
     ];
-    const orderMap = { CRUISING: 0, TEASE: 1, FL_LOOP: 2, BASS_SWAP: 3, ECHO_RIDE: 4 };
+    const orderMap = { CRUISING: 0, TEASE: 1, FL_LOOP: 2, WORDPLAY: 2, BASS_SWAP: 3, ECHO_RIDE: 4 };
     const curRank = orderMap[s.phase_code] || 0;
     for (const [id, code, rank] of stages) {
       const el = document.getElementById(id);
@@ -1083,6 +1125,7 @@
   }
 
   document.getElementById('btnMix').addEventListener('click', () => postJson('/api/mix-now'));
+  document.getElementById('btnSurprise').addEventListener('click', () => postJson('/api/surprise'));
   document.getElementById('btnPause').addEventListener('click', () => postJson('/api/pause'));
 
   const bedSlider = document.getElementById('bedSlider');
@@ -1116,6 +1159,7 @@
     }
     if (e.key === ' ') { e.preventDefault(); postJson('/api/pause'); }
     if (e.key === 'm' || e.key === 'M') postJson('/api/mix-now');
+    if (e.key === 's' || e.key === 'S') postJson('/api/surprise');
   });
 
   // Live 30fps SSE stream with automatic reconnect
@@ -1140,7 +1184,7 @@
     const m = state?.meters || { sub: 0.15, mid: 0.1, high: 0.1, rms: 0.12, peak: 0.15, waveform: [] };
     const bpm = state?.master_bpm || 132;
     const beatPhase = state?.beat_phase || 0;
-    const isLooping = state?.phase_code === 'FL_LOOP' || state?.phase_code === 'BASS_SWAP';
+    const isLooping = state?.phase_code === 'FL_LOOP' || state?.phase_code === 'WORDPLAY' || state?.phase_code === 'BASS_SWAP';
     const isMixing = state && state.phase_code !== 'CRUISING';
 
     smoothSub += (m.sub - smoothSub) * 0.24;

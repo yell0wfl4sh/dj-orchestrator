@@ -188,3 +188,84 @@ impl TechnoDrumBed {
         [l, r]
     }
 }
+
+/// Subtle key-locked sidechain-pumping hypnotic harmonic pad that acts as an underlying musical
+/// thread bridging transitions so two songs feel like one continuous evolving journey.
+#[derive(Debug, Clone)]
+pub struct HarmonicBridgePad {
+    sample_rate: f32,
+    freq_hz: f32,
+    target_freq_hz: f32,
+    phase_root: f32,
+    phase_fifth: f32,
+    phase_oct: f32,
+    phase_detune: f32,
+    level: f32,
+    target_level: f32,
+    smooth: f32,
+    warm_lp: Biquad,
+}
+
+impl HarmonicBridgePad {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            sample_rate,
+            freq_hz: 110.0,
+            target_freq_hz: 110.0,
+            phase_root: 0.0,
+            phase_fifth: 0.0,
+            phase_oct: 0.0,
+            phase_detune: 0.0,
+            level: 0.0,
+            target_level: 0.0,
+            smooth: 1.0 - (-1.0 / (0.08 * sample_rate)).exp(),
+            warm_lp: Biquad::lowpass(sample_rate, 980.0, 0.9),
+        }
+    }
+
+    pub fn set_target(&mut self, root_hz: f32, level: f32) {
+        self.target_freq_hz = root_hz.clamp(55.0, 260.0);
+        self.target_level = level.clamp(0.0, 0.65);
+    }
+
+    pub fn level(&self) -> f32 {
+        self.level
+    }
+
+    /// Generates one stereo frame of warm sidechain-pumping harmonic pad synchronized to `beat_phase`.
+    #[inline]
+    pub fn next_frame(&mut self, beat_phase: f64) -> [f32; 2] {
+        self.level += (self.target_level - self.level) * self.smooth;
+        self.freq_hz += (self.target_freq_hz - self.freq_hz) * (self.smooth * 0.25);
+
+        if self.level < 0.0005 {
+            return [0.0, 0.0];
+        }
+
+        let inv_sr = 1.0 / self.sample_rate;
+        // Octave 3 root + warm fifth + octave shimmer (gentle detuned stereo spread)
+        let f_root = self.freq_hz * 2.0;
+        let f_fifth = f_root * 1.498_307;
+        let f_oct = f_root * 2.0;
+        let f_det = f_root * 1.004;
+
+        self.phase_root = (self.phase_root + f_root * inv_sr).fract();
+        self.phase_fifth = (self.phase_fifth + f_fifth * inv_sr).fract();
+        self.phase_oct = (self.phase_oct + f_oct * inv_sr).fract();
+        self.phase_detune = (self.phase_detune + f_det * inv_sr).fract();
+
+        let s_root = (2.0 * PI * self.phase_root).sin();
+        let s_fifth = (2.0 * PI * self.phase_fifth).sin();
+        let s_oct = (2.0 * PI * self.phase_oct).sin();
+        let s_det = (2.0 * PI * self.phase_detune).sin();
+
+        // Classic techno kick sidechain pump (ducks cleanly on beat 0.0, swells on offbeat!)
+        let pump = (1.0 - (-((beat_phase as f32) * 7.0)).exp()).clamp(0.18, 1.0);
+        let raw_l = (s_root * 0.40 + s_fifth * 0.28 + s_oct * 0.16 + s_det * 0.16) * 0.22;
+        let raw_r = (s_det * 0.40 + s_fifth * 0.28 + s_oct * 0.16 + s_root * 0.16) * 0.22;
+
+        let warm = self.warm_lp.process([raw_l, raw_r]);
+        let g = self.level * pump;
+        [warm[0] * g, warm[1] * g]
+    }
+}

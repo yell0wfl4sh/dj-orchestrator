@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use dj_audio::mixer::{AutoDjEngine, DeckSnapshot, MixerSnapshot, QueuedTrackInfo};
+use dj_audio::mixer::{
+    AutoDjEngine, DeckSnapshot, MixerSnapshot, QueuedTrackInfo, TransitionPhase,
+};
 use dj_curator::{MoodProfile, PrefetchState, UpcomingTrack};
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +17,7 @@ pub struct BoothControl {
     pub engine: Arc<Mutex<AutoDjEngine>>,
     pub mood_slug: String,
     pub mood_description: String,
+    pub rules_summary: String,
     pub lookahead: usize,
     pub local_mode: bool,
     pub prefetch: PrefetchState,
@@ -27,8 +30,11 @@ struct UiDeck {
     title: Option<String>,
     bpm: Option<f32>,
     key: Option<String>,
+    vocal_density: f32,
+    lyrics_heavy: bool,
     position_secs: f64,
     duration_secs: f64,
+    pick_in_secs: Option<f64>,
     drop_secs: Option<f64>,
     mix_out_secs: Option<f64>,
     playing: bool,
@@ -48,6 +54,7 @@ struct UiQueueItem {
     duration_secs: f64,
     energy: f32,
     status: &'static str,
+    note: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -76,12 +83,18 @@ struct UiStatePayload {
     active_deck: String,
     phase: String,
     phase_code: &'static str,
+    transition_kind: String,
+    transition_reason: String,
     transition_progress: f32,
+    cruise_elapsed_secs: f64,
+    cruise_budget_secs: f64,
     techno_bed_level: f32,
     techno_bed_intensity: f32,
+    harmonic_pad_level: f32,
     tracks_played: usize,
     mood_slug: String,
     mood_description: String,
+    rules_summary: String,
     lookahead: usize,
     local_mode: bool,
     currently_downloading: Option<String>,
@@ -150,6 +163,14 @@ fn handle_client(mut stream: TcpStream, booth: Arc<Mutex<BoothControl>>) {
             if let Ok(ctx) = booth.lock() {
                 if let Ok(mut eng) = ctx.engine.lock() {
                     eng.trigger_mix_now();
+                }
+            }
+            write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#);
+        }
+        ("POST", "/api/surprise") => {
+            if let Ok(ctx) = booth.lock() {
+                if let Ok(mut eng) = ctx.engine.lock() {
+                    eng.trigger_surprise_mix_now();
                 }
             }
             write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#);
@@ -295,12 +316,13 @@ fn serialize_state(booth: &Arc<Mutex<BoothControl>>) -> String {
 }
 
 fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
-    let (engine_arc, mood_slug, mood_description, lookahead, local_mode, prefetch) =
+    let (engine_arc, mood_slug, mood_description, rules_summary, lookahead, local_mode, prefetch) =
         match booth.lock() {
             Ok(ctx) => (
                 Arc::clone(&ctx.engine),
                 ctx.mood_slug.clone(),
                 ctx.mood_description.clone(),
+                ctx.rules_summary.clone(),
                 ctx.lookahead,
                 ctx.local_mode,
                 ctx.prefetch.clone(),
@@ -311,6 +333,7 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
                     Arc::clone(&ctx.engine),
                     ctx.mood_slug.clone(),
                     ctx.mood_description.clone(),
+                    ctx.rules_summary.clone(),
                     ctx.lookahead,
                     ctx.local_mode,
                     ctx.prefetch.clone(),
@@ -329,11 +352,12 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
     }
 
     let phase_code = match snap.phase {
-        dj_audio::mixer::TransitionPhase::Cruising => "CRUISING",
-        dj_audio::mixer::TransitionPhase::TeaseInBackground => "TEASE",
-        dj_audio::mixer::TransitionPhase::FlKickLoopBreak => "FL_LOOP",
-        dj_audio::mixer::TransitionPhase::BuildAndBassSwap => "BASS_SWAP",
-        dj_audio::mixer::TransitionPhase::GhostRideOut => "ECHO_RIDE",
+        TransitionPhase::Cruising => "CRUISING",
+        TransitionPhase::TeaseInBackground => "TEASE",
+        TransitionPhase::FlKickLoopBreak => "FL_LOOP",
+        TransitionPhase::WordplayVocalEcho => "WORDPLAY",
+        TransitionPhase::BuildAndBassSwap => "BASS_SWAP",
+        TransitionPhase::GhostRideOut => "ECHO_RIDE",
     };
 
     let presets = MoodProfile::list_presets()
@@ -350,12 +374,18 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
         active_deck: snap.active_deck.to_string(),
         phase: snap.phase.to_string(),
         phase_code,
+        transition_kind: snap.transition_kind.to_string(),
+        transition_reason: snap.transition_reason,
         transition_progress: snap.transition_progress,
+        cruise_elapsed_secs: snap.cruise_elapsed_secs,
+        cruise_budget_secs: snap.cruise_budget_secs,
         techno_bed_level: snap.techno_bed_level,
         techno_bed_intensity: snap.techno_bed_intensity,
+        harmonic_pad_level: snap.harmonic_pad_level,
         tracks_played: snap.tracks_played,
         mood_slug,
         mood_description,
+        rules_summary,
         lookahead,
         local_mode,
         currently_downloading: prefetch.currently_downloading,
@@ -381,8 +411,11 @@ fn map_deck(d: &DeckSnapshot) -> UiDeck {
         title: d.title.clone(),
         bpm: d.bpm,
         key: d.key.map(|k| k.to_string()),
+        vocal_density: d.vocal_density,
+        lyrics_heavy: d.lyrics_heavy,
         position_secs: d.position_secs,
         duration_secs: d.duration_secs,
+        pick_in_secs: d.pick_in_secs,
         drop_secs: d.drop_secs,
         mix_out_secs: d.mix_out_secs,
         playing: d.playing,
@@ -396,13 +429,18 @@ fn map_deck(d: &DeckSnapshot) -> UiDeck {
 }
 
 fn map_engine_queue(q: &QueuedTrackInfo) -> UiQueueItem {
+    let status = match q.transition_kind {
+        dj_audio::mixer::TransitionKind::WordplaySurprise => "SURPRISE NEXT",
+        dj_audio::mixer::TransitionKind::SeamlessThread => "CUED NEXT",
+    };
     UiQueueItem {
         title: q.title.clone(),
         bpm: q.bpm,
         key: q.key.to_string(),
         duration_secs: q.duration_secs,
         energy: q.energy,
-        status: "CUED NEXT",
+        status,
+        note: q.reason.clone(),
     }
 }
 
@@ -414,5 +452,6 @@ fn map_prefetch_queue(u: &UpcomingTrack) -> UiQueueItem {
         duration_secs: u.duration_secs,
         energy: u.energy,
         status: "READY",
+        note: String::new(),
     }
 }

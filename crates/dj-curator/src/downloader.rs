@@ -7,9 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use dj_audio::analysis::chroma_similarity;
 use dj_audio::deck_player::LoadedTrack;
 use dj_audio::io::load_and_analyze_file;
+use dj_audio::mixer::TransitionKind;
 use dj_core::planner::{HarmonicEnergySelector, TrackSelector};
+use dj_core::rules::DjRules;
 use dj_core::track::{TrackId, TrackMetadata};
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +69,17 @@ pub struct TrackReady {
     pub source_query: String,
 }
 
+/// Curator's intelligent selection decision honoring `rules.md` (seamless chroma/harmonic thread
+/// or occasional wordplay/vocal-echo surprise pivot).
+#[derive(Debug, Clone)]
+pub struct TrackSelection {
+    pub track: LoadedTrack,
+    pub source_query: String,
+    pub kind: TransitionKind,
+    pub reason: String,
+    pub is_surprise: bool,
+}
+
 /// Background thread handle that continuously downloads & analyzes songs so `target_lookahead`
 /// (default: 5) songs are always queued ahead according to the active mood.
 pub struct RollingDownloaderHandle {
@@ -115,7 +129,145 @@ impl RollingDownloaderHandle {
         }
     }
 
-    /// Pops the best harmonically compatible track from the buffered downloads, if any are ready.
+    /// Picks the best next track honoring `rules.md`:
+    /// - Prioritizes invisible seamless continuity (Camelot key + 12-bin chroma texture + BPM + energy)
+    /// - Occasionally executes a Wordplay / Vocal-Echo Surprise Pivot on shared lyric words or wildcard draws!
+    pub fn pop_best_next_with_rules(
+        &self,
+        current: Option<&LoadedTrack>,
+        rules: &DjRules,
+        played: &HashSet<TrackId>,
+        target_energy: f32,
+        tracks_since_surprise: usize,
+        mix_step: usize,
+    ) -> Option<TrackSelection> {
+        let mut guard = self.ready_buffer.lock().ok()?;
+        if guard.is_empty() {
+            return None;
+        }
+
+        let Some(curr) = current else {
+            let first = guard.pop_front()?;
+            if let Ok(mut st) = self.state.lock() {
+                sync_upcoming_state(&mut st, &guard);
+            }
+            return Some(TrackSelection {
+                track: first.track,
+                source_query: first.source_query,
+                kind: TransitionKind::SeamlessThread,
+                reason: "Set opener".to_string(),
+                is_surprise: false,
+            });
+        };
+
+        // Collect unplayed indices (falling back to all indices if crate loops)
+        let unplayed: Vec<usize> = guard
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.track.metadata.id != curr.metadata.id && !played.contains(&r.track.metadata.id)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let pool: Vec<usize> = if unplayed.is_empty() {
+            (0..guard.len()).collect()
+        } else {
+            unplayed
+        };
+
+        let surprise_allowed = tracks_since_surprise >= rules.min_tracks_between_surprises
+            && rules.wordplay_surprise_chance > 0.0;
+
+        // 1) Check for explicit shared wordplay hook in titles when surprise pivots are allowed!
+        if surprise_allowed {
+            for &idx in &pool {
+                let cand = &guard[idx].track;
+                if let Some(word) =
+                    rules.shared_wordplay_hook(&curr.metadata.title, &cand.metadata.title)
+                {
+                    let chosen = guard.remove(idx)?;
+                    if let Ok(mut st) = self.state.lock() {
+                        sync_upcoming_state(&mut st, &guard);
+                    }
+                    return Some(TrackSelection {
+                        track: chosen.track,
+                        source_query: chosen.source_query,
+                        kind: TransitionKind::WordplaySurprise,
+                        reason: format!("Wordplay hook '{word}' -> vocal-echo surprise pivot"),
+                        is_surprise: true,
+                    });
+                }
+            }
+        }
+
+        // 2) Score every candidate for invisible seamless sonic continuity (Camelot + Chroma + BPM + Energy).
+        let weight_sum = (rules.weight_harmonic
+            + rules.weight_chroma_continuity
+            + rules.weight_bpm
+            + rules.weight_energy)
+            .max(f32::EPSILON);
+
+        let mut scored: Vec<(usize, f32, f32, f32)> = pool
+            .iter()
+            .map(|&idx| {
+                let cand = &guard[idx].track;
+                let harm = curr.analysis.key.compatibility_with(cand.analysis.key);
+                let chroma = chroma_similarity(&curr.analysis.chroma, &cand.analysis.chroma);
+                let bpm = cand.metadata.bpm_compatibility(curr.analysis.bpm);
+                let energy = (1.0 - (cand.analysis.energy - target_energy.clamp(0.0, 1.0)).abs())
+                    .clamp(0.0, 1.0);
+                let total = (harm * rules.weight_harmonic
+                    + chroma * rules.weight_chroma_continuity
+                    + bpm * rules.weight_bpm
+                    + energy * rules.weight_energy)
+                    / weight_sum;
+                (idx, total, chroma, harm)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        // 3) Occasional surprise wildcard pivot (takes you from one song to an unexpected different track!)
+        let pseudo_roll = deterministic_unit_roll(mix_step, curr.metadata.title.len(), guard.len());
+        if surprise_allowed && scored.len() >= 2 && pseudo_roll < rules.wordplay_surprise_chance {
+            // Pick a contrasting wildcard track (from the lower half of continuity scores!)
+            let wildcard_pos = (scored.len() - 1).max(1);
+            let (idx, _, _, _) = scored[wildcard_pos];
+            let chosen = guard.remove(idx)?;
+            if let Ok(mut st) = self.state.lock() {
+                sync_upcoming_state(&mut st, &guard);
+            }
+            return Some(TrackSelection {
+                track: chosen.track,
+                source_query: chosen.source_query,
+                kind: TransitionKind::WordplaySurprise,
+                reason: "Vocal-echo surprise wildcard jump".to_string(),
+                is_surprise: true,
+            });
+        }
+
+        // 4) Default: Invisible Seamless Thread (highest Camelot + Chroma + BPM continuity!)
+        let (best_idx, _, best_chroma, _) = scored[0];
+        let chosen = guard.remove(best_idx)?;
+        if let Ok(mut st) = self.state.lock() {
+            sync_upcoming_state(&mut st, &guard);
+        }
+        let reason = format!(
+            "Seamless thread · Chroma {:.0}% · {}→{}",
+            best_chroma * 100.0,
+            curr.analysis.key,
+            chosen.track.analysis.key
+        );
+        Some(TrackSelection {
+            track: chosen.track,
+            source_query: chosen.source_query,
+            kind: TransitionKind::SeamlessThread,
+            reason,
+            is_surprise: false,
+        })
+    }
+
+    /// Backwards-compatible helper using default rules.
     pub fn pop_best_next(
         &self,
         current: Option<&TrackMetadata>,
@@ -507,6 +659,17 @@ pub fn load_local_crate(dir: &Path, target_energy: f32) -> Result<Vec<LoadedTrac
     }
 
     Ok(ordered)
+}
+
+fn deterministic_unit_roll(step: usize, salt_a: usize, salt_b: usize) -> f32 {
+    let mut x = (step as u64)
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add((salt_a as u64).wrapping_mul(1_442_695_040_888_963_407))
+        .wrapping_add(salt_b as u64 ^ 0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    ((x & 0xFFFF) as f32) / 65_536.0
 }
 
 fn scan_audio_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
