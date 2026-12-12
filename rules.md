@@ -66,8 +66,8 @@ fl_loop_beats: 8
 techno_bed_intensity: 0.65
 # Subtle key-locked hypnotic pad/drone bridging the background between tracks (0.0 - 0.6).
 harmonic_drone_glue: 0.22
-# Target BPM window for the club floor.
-min_bpm: 122
+# Target BPM window for the club floor (tracks stretch at most +-4.5% to protect vocal pocket).
+min_bpm: 118
 max_bpm: 142
 
 # === 6. Intelligent Next-Track Continuity ===

@@ -293,6 +293,77 @@
     color: #ff7fa0;
     border: 1px solid rgba(255, 59, 107, 0.45);
   }
+  .tag-stems {
+    background: rgba(184, 255, 44, 0.14);
+    color: var(--acid);
+    border: 1px solid rgba(184, 255, 44, 0.45);
+  }
+  .fl-timeline-wrap {
+    position: relative;
+    width: 100%;
+    height: 86px;
+    border-radius: 10px;
+    background: rgba(4, 3, 10, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    overflow: hidden;
+    transition: height 0.25s ease;
+  }
+  /* Expanded FL-Studio Arrangement View Mode (`L` hotkey or FL STUDIO button) */
+  body.fl-mode .hero-space {
+    justify-content: center;
+    padding-bottom: 0;
+  }
+  body.fl-mode .decks {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  body.fl-mode .fl-timeline-wrap {
+    height: 148px;
+    border-color: rgba(0, 240, 255, 0.28);
+  }
+  body.fl-mode .queue-panel {
+    display: none;
+  }
+  .btn-fl.active {
+    border-color: var(--acid);
+    color: var(--acid);
+    background: rgba(184, 255, 44, 0.14);
+  }
+  .strategy-pill {
+    display: inline-block;
+    margin-left: 8px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    background: rgba(0, 240, 255, 0.16);
+    border: 1px solid rgba(0, 240, 255, 0.50);
+    color: #88f8ff;
+  }
+  .strategy-pill.bridge {
+    background: rgba(255, 174, 52, 0.18);
+    border-color: rgba(255, 174, 52, 0.55);
+    color: var(--gold);
+  }
+  .band-box.stem-clickable {
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 6px;
+    transition: background 0.15s ease, opacity 0.15s ease;
+  }
+  .band-box.stem-clickable:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .band-box.stem-muted {
+    opacity: 0.35;
+    text-decoration: line-through;
+  }
+  .fl-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
   .tag-chorus {
     background: rgba(0, 240, 255, 0.20);
     color: #7df6ff;
@@ -786,6 +857,7 @@
           KICK DRIVE
           <input id="bedSlider" type="range" min="0" max="100" value="72" />
         </label>
+        <button id="btnFl" class="btn btn-fl zen-hide" title="Toggle expanded FL-Studio 4-Stem Arrangement Breakdown Viewer (L)">FL Studio</button>
         <button id="btnZen" class="btn btn-zen" title="Toggle hypnotic Zen mode (Z)">Zen</button>
       </div>
     </header>
@@ -798,6 +870,7 @@
         <div id="npMeta" class="np-meta">Waiting for audio stream</div>
         <div id="brainLine" class="brain-line">Honoring rules.md...</div>
         <div id="kickTelemetry" class="kick-telemetry">SMART 909 KICK + RUMBLE STANDBY</div>
+        <div style="margin-top:4px;"><span id="strategyPill" class="strategy-pill">HARMONIC MELODY BLEND</span></div>
       </div>
 
       <div class="choreo-ribbon" id="choreoRibbon">
@@ -815,6 +888,7 @@
           <div class="deck-id-group">
             <span class="deck-badge">DECK A</span>
             <span id="aOnAir" class="tag tag-onair" style="display:none;">ON AIR</span>
+            <span id="aStems" class="tag tag-stems" style="display:none;">4 STEMS</span>
             <span id="aChorus" class="tag tag-chorus" style="display:none;">CHORUS</span>
             <span id="aLoop" class="tag tag-loop" style="display:none;">TUNE LOOP</span>
             <span id="aLyrics" class="tag tag-lyrics" style="display:none;">LYRICS-HEAVY</span>
@@ -826,6 +900,9 @@
           </div>
         </div>
         <div id="aTitle" class="deck-title">Standby</div>
+        <div class="fl-timeline-wrap zen-hide">
+          <canvas id="aFlCanvas" class="fl-canvas"></canvas>
+        </div>
         <div class="progress-wrap">
           <div id="aProg" class="progress-fill"></div>
           <div id="aDropMark" class="cue-mark cue-drop" style="display:none;" title="Drop cue"></div>
@@ -833,10 +910,10 @@
           <div id="aMixMark" class="cue-mark cue-mixout" style="display:none;" title="MixOut cue"></div>
         </div>
         <div class="dsp-row zen-hide">
-          <div class="band-box"><div class="band-label"><span>SUB</span><span id="aSubV">100</span></div><div class="band-bar"><div id="aSubB" class="band-fill fill-sub" style="width:100%"></div></div></div>
-          <div class="band-box"><div class="band-label"><span>LMD</span><span id="aLmdV">100</span></div><div class="band-bar"><div id="aLmdB" class="band-fill fill-lmd" style="width:100%"></div></div></div>
-          <div class="band-box"><div class="band-label"><span>MID</span><span id="aMidV">100</span></div><div class="band-bar"><div id="aMidB" class="band-fill fill-mid" style="width:100%"></div></div></div>
-          <div class="band-box"><div class="band-label"><span>HI</span><span id="aHiV">100</span></div><div class="band-bar"><div id="aHiB" class="band-fill fill-hi" style="width:100%"></div></div></div>
+          <div class="band-box stem-clickable" id="aStem0" data-deck="A" data-stem="0" title="Click to mute/unmute Drums stem"><div class="band-label"><span id="aLbl0">DRM</span><span id="aSubV">100</span></div><div class="band-bar"><div id="aSubB" class="band-fill fill-sub" style="width:100%"></div></div></div>
+          <div class="band-box stem-clickable" id="aStem1" data-deck="A" data-stem="1" title="Click to mute/unmute Bass stem"><div class="band-label"><span id="aLbl1">BAS</span><span id="aLmdV">100</span></div><div class="band-bar"><div id="aLmdB" class="band-fill fill-lmd" style="width:100%"></div></div></div>
+          <div class="band-box stem-clickable" id="aStem2" data-deck="A" data-stem="2" title="Click to mute/unmute Vocals stem"><div class="band-label"><span id="aLbl2">VOC</span><span id="aMidV">100</span></div><div class="band-bar"><div id="aMidB" class="band-fill fill-mid" style="width:100%"></div></div></div>
+          <div class="band-box stem-clickable" id="aStem3" data-deck="A" data-stem="3" title="Click to mute/unmute Melody stem"><div class="band-label"><span id="aLbl3">MEL</span><span id="aHiV">100</span></div><div class="band-bar"><div id="aHiB" class="band-fill fill-hi" style="width:100%"></div></div></div>
           <div class="band-box"><div class="band-label"><span>LPF</span><span id="aFltV">FLT 0.0</span><span>HPF</span></div><div class="filter-track"><div id="aFltD" class="filter-dot"></div></div></div>
         </div>
       </article>
@@ -846,6 +923,7 @@
           <div class="deck-id-group">
             <span class="deck-badge">DECK B</span>
             <span id="bOnAir" class="tag tag-onair" style="display:none;">ON AIR</span>
+            <span id="bStems" class="tag tag-stems" style="display:none;">4 STEMS</span>
             <span id="bChorus" class="tag tag-chorus" style="display:none;">CHORUS</span>
             <span id="bLoop" class="tag tag-loop" style="display:none;">TUNE LOOP</span>
             <span id="bLyrics" class="tag tag-lyrics" style="display:none;">LYRICS-HEAVY</span>
@@ -857,6 +935,9 @@
           </div>
         </div>
         <div id="bTitle" class="deck-title">Standby</div>
+        <div class="fl-timeline-wrap zen-hide">
+          <canvas id="bFlCanvas" class="fl-canvas"></canvas>
+        </div>
         <div class="progress-wrap">
           <div id="bProg" class="progress-fill"></div>
           <div id="bDropMark" class="cue-mark cue-drop" style="display:none;" title="Drop cue"></div>
@@ -864,10 +945,10 @@
           <div id="bMixMark" class="cue-mark cue-mixout" style="display:none;" title="MixOut cue"></div>
         </div>
         <div class="dsp-row zen-hide">
-          <div class="band-box"><div class="band-label"><span>SUB</span><span id="bSubV">0</span></div><div class="band-bar"><div id="bSubB" class="band-fill fill-sub" style="width:0%"></div></div></div>
-          <div class="band-box"><div class="band-label"><span>LMD</span><span id="bLmdV">0</span></div><div class="band-bar"><div id="bLmdB" class="band-fill fill-lmd" style="width:0%"></div></div></div>
-          <div class="band-box"><div class="band-label"><span>MID</span><span id="bMidV">0</span></div><div class="band-bar"><div id="bMidB" class="band-fill fill-mid" style="width:0%"></div></div></div>
-          <div class="band-box"><div class="band-label"><span>HI</span><span id="bHiV">0</span></div><div class="band-bar"><div id="bHiB" class="band-fill fill-hi" style="width:0%"></div></div></div>
+          <div class="band-box stem-clickable" id="bStem0" data-deck="B" data-stem="0" title="Click to mute/unmute Drums stem"><div class="band-label"><span id="bLbl0">DRM</span><span id="bSubV">0</span></div><div class="band-bar"><div id="bSubB" class="band-fill fill-sub" style="width:0%"></div></div></div>
+          <div class="band-box stem-clickable" id="bStem1" data-deck="B" data-stem="1" title="Click to mute/unmute Bass stem"><div class="band-label"><span id="bLbl1">BAS</span><span id="bLmdV">0</span></div><div class="band-bar"><div id="bLmdB" class="band-fill fill-lmd" style="width:0%"></div></div></div>
+          <div class="band-box stem-clickable" id="bStem2" data-deck="B" data-stem="2" title="Click to mute/unmute Vocals stem"><div class="band-label"><span id="bLbl2">VOC</span><span id="bMidV">0</span></div><div class="band-bar"><div id="bMidB" class="band-fill fill-mid" style="width:0%"></div></div></div>
+          <div class="band-box stem-clickable" id="bStem3" data-deck="B" data-stem="3" title="Click to mute/unmute Melody stem"><div class="band-label"><span id="bLbl3">MEL</span><span id="bHiV">0</span></div><div class="band-bar"><div id="bHiB" class="band-fill fill-hi" style="width:0%"></div></div></div>
           <div class="band-box"><div class="band-label"><span>LPF</span><span id="bFltV">FLT 0.0</span><span>HPF</span></div><div class="filter-track"><div id="bFltD" class="filter-dot"></div></div></div>
         </div>
       </article>
@@ -947,6 +1028,130 @@
     return `${m}:${sec < 10 ? '0' : ''}${sec}`;
   }
 
+  function drawFlTimeline(canvasId, deck) {
+    const el = document.getElementById(canvasId);
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(rect.width);
+    const h = Math.floor(rect.height);
+    if (el.width !== w * dpr || el.height !== h * dpr) {
+      el.width = w * dpr;
+      el.height = h * dpr;
+    }
+    const c = el.getContext('2d');
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, w, h);
+
+    if (!deck || !deck.duration_secs || deck.duration_secs <= 0) {
+      c.fillStyle = 'rgba(255,255,255,0.22)';
+      c.font = '600 10px Inter, system-ui, sans-serif';
+      c.fillText('FL STEM ARRANGEMENT VIEWER — STANDBY', 10, h * 0.54);
+      return;
+    }
+
+    const dur = deck.duration_secs;
+    const headerH = 14;
+    const laneH = (h - headerH) / 4;
+
+    // 1) FL-Studio Arrangement Section Header Blocks (INTRO / GROOVE / DROP / CHORUS / INST TUNE)
+    const secColors = {
+      'INTRO': 'rgba(130, 140, 175, 0.30)',
+      'GROOVE': 'rgba(0, 240, 255, 0.22)',
+      'DROP': 'rgba(184, 255, 44, 0.36)',
+      'CHORUS': 'rgba(232, 56, 255, 0.32)',
+      'INST TUNE': 'rgba(0, 240, 255, 0.36)',
+      'VERSE': 'rgba(255, 174, 52, 0.24)'
+    };
+    const sections = deck.sections || [];
+    for (const sec of sections) {
+      const x0 = (sec.start_secs / dur) * w;
+      const x1 = (sec.end_secs / dur) * w;
+      const bw = Math.max(1, x1 - x0);
+      c.fillStyle = secColors[sec.label] || 'rgba(255,255,255,0.12)';
+      c.fillRect(x0, 0, bw - 1, headerH - 1);
+      if (bw > 34) {
+        c.fillStyle = 'rgba(255,255,255,0.86)';
+        c.font = '700 8px Inter, system-ui, sans-serif';
+        c.fillText(sec.label, x0 + 3, 10);
+      }
+    }
+
+    // 2) 4 FL-Studio Color-Coded Stem Lanes (DRUMS / BASS / VOCALS / MELODY)
+    const wf = deck.stem_waveforms;
+    const sg = deck.stem_gains || { drums: 1, bass: 1, vocals: 1, other: 1, drums_kick_cut: false, bass_sub_cut: false };
+    const mutes = deck.stem_mutes || [false, false, false, false];
+    const lanes = [
+      { key: 'drums',  label: mutes[0] ? 'MUTE' : (sg.drums_kick_cut ? 'DRM*' : 'DRM'), color: '#ff9a2e', gain: mutes[0] ? 0 : sg.drums },
+      { key: 'bass',   label: mutes[1] ? 'MUTE' : (sg.bass_sub_cut ? 'BAS*' : 'BAS'), color: '#ff3b6b', gain: mutes[1] ? 0 : sg.bass },
+      { key: 'vocals', label: mutes[2] ? 'MUTE' : 'VOC', color: '#e838ff', gain: mutes[2] ? 0 : sg.vocals },
+      { key: 'other',  label: mutes[3] ? 'MUTE' : 'MEL', color: '#00f0ff', gain: mutes[3] ? 0 : sg.other }
+    ];
+
+    lanes.forEach((lane, idx) => {
+      const y0 = headerH + idx * laneH;
+      const cy = y0 + laneH * 0.5;
+      c.strokeStyle = 'rgba(255,255,255,0.06)';
+      c.beginPath();
+      c.moveTo(0, y0);
+      c.lineTo(w, y0);
+      c.stroke();
+
+      const arr = wf ? wf[lane.key] : null;
+      const alpha = Math.max(0.14, Math.min(1.0, lane.gain));
+      if (arr && arr.length > 0) {
+        const stepW = w / arr.length;
+        c.fillStyle = lane.color;
+        c.globalAlpha = alpha * 0.85;
+        for (let i = 0; i < arr.length; i++) {
+          const amp = arr[i] * (laneH * 0.44);
+          if (amp > 0.4) {
+            c.fillRect(i * stepW, cy - amp, Math.max(1, stepW - 0.6), amp * 2);
+          }
+        }
+        c.globalAlpha = 1.0;
+      }
+
+      // Lane label pill on left
+      c.fillStyle = 'rgba(5, 4, 10, 0.72)';
+      c.fillRect(2, y0 + 2, 28, laneH - 4);
+      c.fillStyle = lane.gain > 0.05 ? lane.color : 'rgba(255,255,255,0.28)';
+      c.font = '800 8px Inter, system-ui, sans-serif';
+      c.fillText(lane.label, 4, y0 + laneH - 4);
+    });
+
+    // 3) Cue Markers (PickIn = White, Drop = Acid Green, Clean Tune Loop = Cyan, MixOut = Gold)
+    const drawCue = (secs, color, tag) => {
+      if (secs == null) return;
+      const x = (secs / dur) * w;
+      c.strokeStyle = color;
+      c.lineWidth = 1.5;
+      c.beginPath();
+      c.moveTo(x, headerH);
+      c.lineTo(x, h);
+      c.stroke();
+      if (tag && h >= 120) {
+        c.fillStyle = color;
+        c.font = '800 8px Inter, system-ui, sans-serif';
+        c.fillText(tag, Math.min(w - 34, x + 3), headerH + 10);
+      }
+    };
+    drawCue(deck.pick_in_secs, 'rgba(255,255,255,0.55)', 'PICK');
+    drawCue(deck.drop_secs, '#b8ff2c', 'DROP');
+    drawCue(deck.clean_loop_secs, '#00f0ff', 'LOOP');
+    drawCue(deck.mix_out_secs, '#ffae34', 'EXIT');
+
+    // 4) Live Playhead Laser
+    const px = Math.min(w - 1, Math.max(0, (deck.position_secs / dur) * w));
+    c.strokeStyle = '#ffffff';
+    c.lineWidth = 1.8;
+    c.beginPath();
+    c.moveTo(px, 0);
+    c.lineTo(px, h);
+    c.stroke();
+  }
+
   function updateDeckUI(prefix, deck, isMaster) {
     const card = document.getElementById(prefix === 'a' ? 'cardA' : 'cardB');
     const hue = keyToHue(deck.key, prefix === 'a' ? 295 : 190);
@@ -956,6 +1161,7 @@
     card.classList.toggle('dim', !deck.playing);
 
     document.getElementById(`${prefix}OnAir`).style.display = isMaster ? 'inline-block' : 'none';
+    document.getElementById(`${prefix}Stems`).style.display = deck.has_stems ? 'inline-block' : 'none';
     const chorusEl = document.getElementById(`${prefix}Chorus`);
     chorusEl.style.display = deck.playing && deck.in_chorus ? 'inline-block' : 'none';
     document.getElementById(`${prefix}Loop`).style.display = deck.looping ? 'inline-block' : 'none';
@@ -972,6 +1178,8 @@
     document.getElementById(`${prefix}Bpm`).textContent = deck.bpm ? `${deck.bpm.toFixed(1)} BPM` : '--- BPM';
     document.getElementById(`${prefix}Time`).textContent = `${fmtTime(deck.position_secs)} / ${fmtTime(deck.duration_secs)}`;
     document.getElementById(`${prefix}Title`).textContent = deck.title || 'Standby';
+
+    drawFlTimeline(`${prefix}FlCanvas`, deck);
 
     const pct = deck.duration_secs > 0 ? Math.min(100, (deck.position_secs / deck.duration_secs) * 100) : 0;
     document.getElementById(`${prefix}Prog`).style.width = `${pct.toFixed(2)}%`;
@@ -1003,10 +1211,30 @@
       document.getElementById(`${prefix}${idBase}V`).textContent = p;
       document.getElementById(`${prefix}${idBase}B`).style.width = `${Math.min(100, p)}%`;
     };
-    setBand('Sub', deck.sub);
-    setBand('Lmd', deck.low_mid);
-    setBand('Mid', deck.mid);
-    setBand('Hi', deck.high);
+    if (deck.has_stems && deck.stem_gains) {
+      document.getElementById(`${prefix}Lbl0`).textContent = deck.stem_gains.drums_kick_cut ? 'DRM*' : 'DRM';
+      document.getElementById(`${prefix}Lbl1`).textContent = deck.stem_gains.bass_sub_cut ? 'BAS*' : 'BAS';
+      document.getElementById(`${prefix}Lbl2`).textContent = 'VOC';
+      document.getElementById(`${prefix}Lbl3`).textContent = 'MEL';
+      setBand('Sub', deck.stem_gains.drums);
+      setBand('Lmd', deck.stem_gains.bass);
+      setBand('Mid', deck.stem_gains.vocals);
+      setBand('Hi', deck.stem_gains.other);
+      const mutes = deck.stem_mutes || [false, false, false, false];
+      for (let i = 0; i < 4; i++) {
+        const el = document.getElementById(`${prefix}Stem${i}`);
+        if (el) el.classList.toggle('stem-muted', Boolean(mutes[i]));
+      }
+    } else {
+      document.getElementById(`${prefix}Lbl0`).textContent = 'SUB';
+      document.getElementById(`${prefix}Lbl1`).textContent = 'LMD';
+      document.getElementById(`${prefix}Lbl2`).textContent = 'MID';
+      document.getElementById(`${prefix}Lbl3`).textContent = 'HI';
+      setBand('Sub', deck.sub);
+      setBand('Lmd', deck.low_mid);
+      setBand('Mid', deck.mid);
+      setBand('Hi', deck.high);
+    }
 
     const fltPct = ((deck.filter_knob + 1) / 2) * 100;
     document.getElementById(`${prefix}FltD`).style.left = `${fltPct.toFixed(1)}%`;
@@ -1089,6 +1317,15 @@
       : `${activeDeck.key || '--'} • Next intelligent mix in ~${fmtTime(budgetRem)} (${activeDeck.lyrics_heavy ? 'lyrics-heavy short window' : 'club pacing'})`;
     document.getElementById('brainLine').textContent = s.transition_reason || 'Honoring rules.md';
     document.getElementById('rulesChip').textContent = s.rules_summary || 'rules.md';
+    const stratEl = document.getElementById('strategyPill');
+    if (stratEl) {
+      const strat = s.transition_strategy || 'HARMONIC MELODY BLEND';
+      const kc = Math.round((s.key_compatibility ?? 1.0) * 100);
+      stratEl.textContent = isMixing
+        ? `FL STRATEGY: ${strat} (${kc}% KEY MATCH)`
+        : `FL STUDIO 4-STEM ENGINE • ${strat}`;
+      stratEl.classList.toggle('bridge', strat.includes('DRUM-BRIDGE'));
+    }
 
     // 4-Stage Choreography Ribbon
     const isWordplay = s.transition_kind === 'WORDPLAY SURPRISE' || s.phase_code === 'WORDPLAY';
@@ -1205,6 +1442,18 @@
     }
   });
 
+  function toggleFlMode() {
+    document.body.classList.toggle('fl-mode');
+    document.getElementById('btnFl').classList.toggle('active', document.body.classList.contains('fl-mode'));
+  }
+  document.getElementById('btnFl').addEventListener('click', toggleFlMode);
+
+  document.querySelectorAll('.stem-clickable').forEach(el => {
+    el.addEventListener('click', () => {
+      postJson('/api/stem-mute', { deck: el.dataset.deck, stem: Number(el.dataset.stem) });
+    });
+  });
+
   function toggleZen() {
     document.body.classList.toggle('zen');
     document.getElementById('btnZen').classList.toggle('active', document.body.classList.contains('zen'));
@@ -1213,6 +1462,7 @@
   window.addEventListener('keydown', e => {
     if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
     if (e.key === 'z' || e.key === 'Z') toggleZen();
+    if (e.key === 'l' || e.key === 'L') toggleFlMode();
     if (e.key === 'f' || e.key === 'F') {
       if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
       else document.exitFullscreen?.();

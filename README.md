@@ -1,14 +1,16 @@
 # dj-orchestrator
 
-A real-time **AI DJ & KI/KI-inspired techno beat-mixing engine** written in Rust — built to mix **Indian / Hindi (and occasional regional & underground techno)** tracks with **editable, hot-reloaded `rules.md`**, lyrics-heavy early switching, drop-aligned Pick & Drop phrasing, continuous harmonic-thread seamless blends, occasional Wordplay / Vocal-Echo Surprise Pivots, a 60fps hypnotic Web UI, and a rolling 5-song mood downloader.
+A real-time **AI DJ, Live 4-Stem Techno Remix & FL-Studio Arrangement Engine** written in Rust — built to mix **original Indian / Hindi (and occasional regional & underground techno)** songs with **Demucs GPU 4-stem separation (`drums`, `bass`, `vocals`, `other`)**, transient-locked beat tracking, **editable hot-reloaded `rules.md`**, key-aware FL transitions (`HARMONIC MELODY BLEND` vs `DRUM-BRIDGE DROP` vs `ACAPELLA WORDPLAY`), a Smart Vocal-Boundary Unmute Gate, a 60fps hypnotic Web UI with expandable **FL-Studio 4-Stem Breakdown Viewer**, and a rolling 5-song mood downloader.
 
 ## Customizable DJ Rulebook (`rules.md`)
 
-All DJ style & pacing instincts live cleanly in [rules.md](rules.md) and **hot-reload live every ~2 seconds** while music plays:
-- **Never play whole 5-minute songs:** Caps cruise time (`max_play_secs`) and automatically switches even earlier (`lyrics_heavy_max_secs`) when DSP `vocal_density` detects a lyrics-heavy Hindi track.
-- **Pick & Drop with weight:** Skips slow intros (`skip_slow_intros`) and calculates incoming entry so the incoming track's **Drop** slams right onto the downbeat **Bass Swap** (`align_incoming_drop_to_bass_swap`).
-- **Invisible seamless continuity:** Matches tracks using **12-bin Chroma fingerprint similarity + Camelot key + BPM**, while weaving a subtle sidechain-pumping key-locked **Harmonic Bridge Pad** + FL beat/kick loop + 909 pulse underneath the transition so it sounds like one evolving track.
-- **Occasional Wordplay / Vocal-Echo Surprise Pivot:** Uses shared lyric/title hook words or timed wildcard pivots (`wordplay_surprise_chance`) to spotlight outgoing vocals into a rhythmic dub-echo freeze, then SLAM unexpectedly into a surprise track's Drop!
+All DJ style, live remix & pacing instincts live cleanly in [rules.md](rules.md) and **hot-reload live every ~2 seconds** while music plays:
+- **Live 4-Stem Techno Remixing of Originals (`source_mode: originals`):** Fetches original studio songs and remixes them live — steep 24 dB/oct `340 Hz` drums kick-cut + `105 Hz` bass sub-carve, punchy TR-909 kick + pre-LPF saturated mono Berlin sub-rumble (`<114 Hz`), tiered per-stem sidechain ducking, dedicated 3.2:1 vocal compressor + de-harsh EQ, shared studio room + 2.5:1 VCA mixbus glue compressor, and rubato/beatless intro respect (holds the 909 out until the groove lands!).
+- **Never cut a chorus or switch mid-word:** Caps cruise time (`max_play_secs`, shorter `lyrics_heavy_max_secs` for lyrics-heavy songs), holds 100% volume until an active chorus finishes (`let_chorus_complete`), and uses a real-time **Smart Vocal-Boundary Unmute Gate** on incoming `vocals` stems so singers never enter mid-syllable.
+- **Intelligent Key-Aware FL Transitions:**
+  - **Compatible keys (`>= 65%` Camelot match & close BPM) -> `HARMONIC MELODY BLEND`:** Smooth overlapping melodies + vocal-free 4-stem FL loops + dark Berlin bridge pad -> Bar 12 breathless kick cut -> Bar 13 sub-boom Drop Slam.
+  - **Clashing keys (`< 65%`) or wide BPM gap -> `DRUM-BRIDGE DROP`:** Zero melodic dissonance — dub-echoes outgoing vocals/melody out first -> executes a vocal-free tempo glide inside a hypnotic Berlin drum bridge + dark tension pad locked to the incoming track's key -> sweeps incoming hook + unbroken pre-drop vocal pickup -> Bar 12 breathless cut -> Bar 13 chest-hitting sub-boom Drop Slam!
+  - **Occasional `ACAPELLA WORDPLAY`:** Isolates outgoing studio vocals into rhythmic dotted-eighth dub echo before dropping unexpectedly into a hook-linked track.
 
 ## How the Mixing Engine Works
 
@@ -29,14 +31,17 @@ dj-orchestrator/
 │   ├── dj-audio/               # Real-time DSP & mixing engine:
 │   │   └── src/
 │   │       ├── analysis.rs     # BPM, downbeat phase, Camelot key, cues & auto-gain loudness
-│   │       ├── dsp.rs          # 4-band LR4 (24 dB/oct) isolator, resonant DJ filter, dub delay, limiter
-│   │       ├── slicer.rs       # FL-style beat-locked kick/groove loop slicer + 909 techno drum bed
-│   │       ├── deck_player.rs  # Cubic pitch-sync resampler & per-deck FX chain
-│   │       ├── mixer.rs        # Dual-deck AutoDjEngine with 4-phase KI/KI transition choreography
+│   │       ├── stems.rs        # Demucs 4-stem loader, transient-locked BeatGrid & FL arrangement sections
+│   │       ├── dsp.rs          # 4-band LR4 isolator, resonant DJ filter, dub delay, VCA glue bus, limiter
+│   │       ├── slicer.rs       # FL-style vocal-free loop slicer, 909 + saturated Berlin rumble, riser & drop boom
+│   │       ├── deck_player.rs  # 4-stem deck, per-stem HPF/sidechain, vocal compressor & smart vocal unmute gate
+│   │       ├── mixer.rs        # Dual-deck AutoDjEngine with key-aware FL transition choreography
 │   │       └── io.rs           # Symphonia decoder (MP3/WAV/FLAC/OGG/M4A), cpal live output, WAV export
 │   ├── dj-curator/             # Mood profiles (Hindi/Indian + techno) & rolling 5-song yt-dlp downloader
 │   ├── dj-adapters/            # MIDI / OSC / Stdout control backends
-│   └── dj-cli/                 # `dj-orchestrator` live booth CLI & offline mix renderer
+│   └── dj-cli/                 # `dj-orchestrator` live booth CLI, FL-Studio Web UI & offline mix renderer
+├── tools/
+│   └── stem_analyzer.py        # Optional GPU Demucs (`htdemucs`) 4-stem separator & transient beat tracker
 ├── docs/architecture.md        # Signal flow & architecture notes
 └── .github/workflows/ci.yml    # GitHub Actions CI (fmt, clippy, test)
 ```
@@ -52,10 +57,13 @@ Requires `yt-dlp` and `ffmpeg` on `PATH` (WinGet installs are auto-discovered) f
 cargo run --release -p dj-cli -- live --mood techno-bollywood --lookahead 5 --open
 
 # Keyboard shortcuts inside the Web UI:
+#   L     Toggle expanded FL-Studio 4-Stem Arrangement Breakdown Viewer
 #   Z     Toggle Zen mode (ambient full-screen hypnotic visuals)
 #   F     Fullscreen
-#   M     Mix Now (trigger 16-bar KI/KI + FL overlap on next bar downbeat)
+#   M     Mix Now (trigger 16-bar key-aware FL transition on next bar downbeat)
+#   S     Surprise (trigger Acapella Wordplay vocal-echo pivot)
 #   Space Pause / Resume
+#   Click DRM / BAS / VOC / MEL on either deck to mute/unmute individual stems live!
 
 # Try other built-in moods or switch moods live inside the browser UI:
 cargo run --release -p dj-cli -- moods

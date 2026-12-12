@@ -4,6 +4,7 @@ pub mod dsp;
 pub mod io;
 pub mod mixer;
 pub mod slicer;
+pub mod stems;
 
 use std::fmt;
 

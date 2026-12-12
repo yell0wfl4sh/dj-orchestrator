@@ -9,6 +9,9 @@
 # Local audio libraries / stems / set exports
 /audio/
 /sets/
+/.venv/
+__pycache__/
+*.pyc
 *.wav
 *.flac
 *.mp3

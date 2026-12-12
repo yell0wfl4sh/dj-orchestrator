@@ -37,6 +37,18 @@ impl Biquad {
         f
     }
 
+    pub fn bandpass(sample_rate: f32, freq: f32, q: f32) -> Self {
+        let mut f = Self::bypass();
+        f.set_bandpass(sample_rate, freq, q);
+        f
+    }
+
+    pub fn peaking_eq(sample_rate: f32, freq: f32, q: f32, gain_db: f32) -> Self {
+        let mut f = Self::bypass();
+        f.set_peaking_eq(sample_rate, freq, q, gain_db);
+        f
+    }
+
     pub fn set_lowpass(&mut self, sample_rate: f32, freq: f32, q: f32) {
         let nyquist = sample_rate * 0.45;
         let clamped_freq = freq.clamp(20.0, nyquist);
@@ -65,6 +77,37 @@ impl Biquad {
         self.b2 = ((1.0 + cos_w0) * 0.5) / a0;
         self.a1 = (-2.0 * cos_w0) / a0;
         self.a2 = (1.0 - alpha) / a0;
+    }
+
+    pub fn set_bandpass(&mut self, sample_rate: f32, freq: f32, q: f32) {
+        let nyquist = sample_rate * 0.45;
+        let clamped_freq = freq.clamp(25.0, nyquist);
+        let w0 = 2.0 * PI * clamped_freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.15));
+
+        let a0 = 1.0 + alpha;
+        self.b0 = alpha / a0;
+        self.b1 = 0.0;
+        self.b2 = -alpha / a0;
+        self.a1 = (-2.0 * cos_w0) / a0;
+        self.a2 = (1.0 - alpha) / a0;
+    }
+
+    pub fn set_peaking_eq(&mut self, sample_rate: f32, freq: f32, q: f32, gain_db: f32) {
+        let nyquist = sample_rate * 0.45;
+        let clamped_freq = freq.clamp(25.0, nyquist);
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * clamped_freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.2));
+
+        let a0 = 1.0 + alpha / a;
+        self.b0 = (1.0 + alpha * a) / a0;
+        self.b1 = (-2.0 * cos_w0) / a0;
+        self.b2 = (1.0 - alpha * a) / a0;
+        self.a1 = (-2.0 * cos_w0) / a0;
+        self.a2 = (1.0 - alpha / a) / a0;
     }
 
     pub fn reset(&mut self) {
@@ -379,6 +422,92 @@ impl DubDelay {
         self.write_idx = (self.write_idx + 1) % len;
 
         [input[0] + filtered[0] * 0.75, input[1] + filtered[1] * 0.75]
+    }
+}
+
+/// Shared studio mixbus glue processor:
+/// - Subtle stereo early-reflection club room glue (5% wet, 320 Hz–4.4 kHz) so separated stems
+///   and live 909 drums occupy the exact same acoustic space.
+/// - SSL/VCA-style mixbus glue compressor (2.5:1 ratio, 25 ms punch-preserving attack, 110 ms release,
+///   with 115 Hz sidechain HPF so deep 55 Hz kicks punch cleanly without pumping the whole mix!).
+#[derive(Debug, Clone)]
+pub struct MasterGlueBus {
+    room_l: Vec<f32>,
+    room_r: Vec<f32>,
+    room_idx: usize,
+    taps_l: [usize; 3],
+    taps_r: [usize; 3],
+    room_hp: Biquad,
+    room_lp: Biquad,
+    sc_hp: Biquad,
+    env: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+}
+
+impl MasterGlueBus {
+    pub fn new(sample_rate: f32) -> Self {
+        let len = ((sample_rate * 0.08) as usize).max(256);
+        let tap = |ms: f32| ((sample_rate * ms * 0.001) as usize).clamp(8, len - 2);
+        Self {
+            room_l: vec![0.0; len],
+            room_r: vec![0.0; len],
+            room_idx: 0,
+            taps_l: [tap(13.1), tap(23.7), tap(37.3)],
+            taps_r: [tap(16.7), tap(28.3), tap(41.9)],
+            room_hp: Biquad::highpass(sample_rate, 320.0, 0.707),
+            room_lp: Biquad::lowpass(sample_rate, 4_400.0, 0.707),
+            sc_hp: Biquad::highpass(sample_rate, 115.0, 0.707),
+            env: 0.0,
+            // 25 ms attack lets 909 kick transient punch cleanly before glue clamps down
+            attack_coeff: 1.0 - (-1.0 / (0.025 * sample_rate)).exp(),
+            release_coeff: 1.0 - (-1.0 / (0.110 * sample_rate)).exp(),
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
+        // 1) Shared studio room early-reflection glue (keeps sub <320 Hz 100% tight/dry!)
+        let len = self.room_l.len();
+        let filtered = self.room_lp.process(self.room_hp.process(input));
+        self.room_l[self.room_idx] = filtered[0];
+        self.room_r[self.room_idx] = filtered[1];
+
+        let mut rl = 0.0_f32;
+        let mut rr = 0.0_f32;
+        const W: [f32; 3] = [0.48, 0.32, 0.20];
+        for i in 0..3 {
+            let il = (self.room_idx + len - self.taps_l[i]) % len;
+            let ir = (self.room_idx + len - self.taps_r[i]) % len;
+            // Subtle stereo cross-reflection
+            rl += self.room_l[il] * W[i] * 0.8 + self.room_r[ir] * W[i] * 0.2;
+            rr += self.room_r[ir] * W[i] * 0.8 + self.room_l[il] * W[i] * 0.2;
+        }
+        self.room_idx = (self.room_idx + 1) % len;
+
+        let glued = [input[0] + rl * 0.06, input[1] + rr * 0.06];
+
+        // 2) VCA Mixbus Glue Compressor with 115 Hz sidechain HPF (kick stays huge, mids glue cleanly!)
+        let sc = self.sc_hp.process(glued);
+        let detector = sc[0].abs().max(sc[1].abs());
+        let coeff = if detector > self.env {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        self.env += (detector - self.env) * coeff;
+
+        let threshold = 0.36_f32; // ~ -8.9 dBFS
+        let comp_gain = if self.env > threshold {
+            let over_db = 20.0 * (self.env / threshold).log10();
+            let gr_db = over_db * (1.0 - 1.0 / 2.4);
+            10.0_f32.powf(-gr_db / 20.0)
+        } else {
+            1.0
+        };
+        // Gentle +1.2 dB makeup so club punch stays forward without pumping
+        let g = comp_gain * 1.14;
+        [glued[0] * g, glued[1] * g]
     }
 }
 

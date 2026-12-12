@@ -13,10 +13,9 @@ use dj_adapters::StdoutAdapter;
 use dj_audio::analysis::analyze_buffer;
 use dj_audio::deck_player::LoadedTrack;
 use dj_audio::dsp::BandGains;
-use dj_audio::io::{
-    load_and_analyze_file, render_engine_to_buffer, synth_kiki_desi_track, write_wav,
-};
+use dj_audio::io::{render_engine_to_buffer, synth_kiki_desi_track, write_wav};
 use dj_audio::mixer::{AutoDjEngine, DeckSnapshot, MixStyleConfig, MixerSnapshot};
+use dj_audio::stems::load_track_with_stems;
 use dj_audio::{AudioBuffer, ENGINE_SAMPLE_RATE};
 use dj_core::deck::DeckId;
 use dj_core::orchestrator::{DjOrchestrator, OrchestratorConfig};
@@ -578,8 +577,10 @@ fn run_render(args: &[String]) {
     let duration_secs: f64 = find_flag(args, "--duration")
         .and_then(|v| v.parse().ok())
         .unwrap_or(180.0);
+    let max_track_secs: Option<f64> =
+        find_flag(args, "--max-track-secs").and_then(|v| v.parse().ok());
 
-    let mood = MoodProfile::from_input(&mood_input);
+    let mood = MoodProfile::from_input_with_source(&mood_input, rules.source_mode);
     let tracks = match load_local_crate(&local_dir, 0.72) {
         Ok(t) => t,
         Err(err) => {
@@ -596,24 +597,41 @@ fn run_render(args: &[String]) {
         format_rules_summary(&rules_path, &rules)
     );
     let mut engine = AutoDjEngine::with_rules(mood.mix_style, rules);
+    engine.set_max_track_play_secs(max_track_secs);
     for t in tracks {
         println!(
-            "  + {} ({:.1} BPM, {}, vocal {:.0}%, drop @{:.0}s)",
-            t.metadata.title,
+            "  + {} ({:.1} BPM, {}, stems={}, vocal {:.0}%, drop @{:.0}s)",
+            clean_display_title(&t.metadata.title),
             t.analysis.bpm,
             t.analysis.key,
+            if t.has_stems() { "4-STEM" } else { "stereo" },
             t.analysis.vocal_density * 100.0,
             t.analysis.drop_secs
         );
         engine.enqueue_track(t);
     }
 
-    let rendered = render_engine_to_buffer(&mut engine, duration_secs);
+    let mut rendered = render_engine_to_buffer(&mut engine, duration_secs);
+    // Apply a smooth 2.2s musical cosine fade-out at the end of the rendered clip (no hard mid-word cut!)
+    let fade_frames = ((rendered.sample_rate as f64) * 2.2) as usize;
+    let total_frames = rendered.frames.len();
+    if total_frames > fade_frames && fade_frames > 0 {
+        let start = total_frames - fade_frames;
+        for i in 0..fade_frames {
+            let t = i as f32 / fade_frames as f32;
+            let gain = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            rendered.frames[start + i][0] *= gain;
+            rendered.frames[start + i][1] *= gain;
+        }
+    }
+    let final_snap = engine.snapshot();
     match write_wav(&out_path, &rendered) {
         Ok(()) => println!(
-            "Rendered {:.1}s mix ({} tracks played) -> {}",
+            "Rendered {:.1}s mix ({} tracks played · strategy={} · last={}) -> {}",
             rendered.duration_secs(),
             engine.tracks_played(),
+            final_snap.transition_strategy,
+            final_snap.transition_reason,
             out_path.display()
         ),
         Err(err) => {
@@ -660,11 +678,7 @@ fn run_synth_mix(args: &[String]) {
             format!("synth://{seed}"),
             buf.duration_secs(),
         );
-        engine.enqueue_track(LoadedTrack {
-            metadata,
-            analysis,
-            buffer: Arc::new(buf),
-        });
+        engine.enqueue_track(LoadedTrack::from_stereo(metadata, analysis, Arc::new(buf)));
     }
 
     let rendered = render_engine_to_buffer(&mut engine, duration_secs);
@@ -694,11 +708,20 @@ fn run_analyze(args: &[String]) {
         std::process::exit(1);
     };
     let path = PathBuf::from(file_arg);
-    match load_and_analyze_file(&path, None) {
+    let stems_root = PathBuf::from("audio").join("stems");
+    match load_track_with_stems(&path, &stems_root, None) {
         Ok(loaded) => {
             println!(
                 "Track:         {}",
                 clean_display_title(&loaded.metadata.title)
+            );
+            println!(
+                "Stems:         {}",
+                if loaded.has_stems() {
+                    "4 STUDIO STEMS (drums/bass/vocals/other via GPU Demucs)"
+                } else {
+                    "stereo fallback"
+                }
             );
             println!("Duration:      {:.1}s", loaded.buffer.duration_secs());
             println!("BPM:           {:.1}", loaded.analysis.bpm);

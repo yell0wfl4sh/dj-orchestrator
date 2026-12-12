@@ -131,11 +131,11 @@ pub fn load_and_analyze_file(
         buffer.duration_secs(),
     );
 
-    Ok(LoadedTrack {
+    Ok(LoadedTrack::from_stereo(
         metadata,
         analysis,
-        buffer: Arc::new(buffer),
-    })
+        Arc::new(buffer),
+    ))
 }
 
 /// Writes a stereo [`AudioBuffer`] to a 16-bit PCM WAV file.

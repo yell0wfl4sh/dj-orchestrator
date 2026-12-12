@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dj_audio::analysis::chroma_similarity;
 use dj_audio::deck_player::LoadedTrack;
-use dj_audio::io::load_and_analyze_file;
 use dj_audio::mixer::TransitionKind;
+use dj_audio::stems::load_track_with_stems;
 use dj_core::planner::{HarmonicEnergySelector, TrackSelector};
 use dj_core::rules::DjRules;
 use dj_core::track::{TrackId, TrackMetadata};
@@ -360,7 +360,12 @@ fn run_prefetch_loop(
     stop_flag: Arc<AtomicBool>,
 ) {
     let mood_dir = download_root.join(&mood.cache_folder);
+    let stems_root = download_root
+        .parent()
+        .unwrap_or(&download_root)
+        .join("stems");
     let _ = fs::create_dir_all(&mood_dir);
+    let _ = fs::create_dir_all(&stems_root);
 
     let mut rng_seed = fresh_session_seed();
     let mut queries = mood.queries.clone();
@@ -377,7 +382,15 @@ fn run_prefetch_loop(
             if stop_flag.load(Ordering::Relaxed) {
                 return;
             }
-            if let Ok(track) = load_and_analyze_file(&path, None) {
+            if let Ok(mut st) = state.lock() {
+                st.currently_downloading = Some(format!(
+                    "Separating 4 stems (GPU): {}",
+                    clean_display_title(
+                        path.file_stem().and_then(|s| s.to_str()).unwrap_or("track")
+                    )
+                ));
+            }
+            if let Ok(track) = load_track_with_stems(&path, &stems_root, None) {
                 seen_paths.insert(path);
                 push_ready(&ready_buffer, &state, track, "cached".to_string());
             }
@@ -422,7 +435,15 @@ fn run_prefetch_loop(
                 if seen_paths.contains(&path) {
                     continue;
                 }
-                match load_and_analyze_file(&path, None) {
+                if let Ok(mut st) = state.lock() {
+                    st.currently_downloading = Some(format!(
+                        "Separating 4 stems (GPU): {}",
+                        clean_display_title(
+                            path.file_stem().and_then(|s| s.to_str()).unwrap_or("track")
+                        )
+                    ));
+                }
+                match load_track_with_stems(&path, &stems_root, None) {
                     Ok(track) => {
                         seen_paths.insert(path);
                         append_cache_log(
@@ -516,17 +537,21 @@ fn download_track_via_ytdlp(query: &str, out_dir: &Path) -> Result<Option<PathBu
         .to_string_lossy()
         .to_string();
 
-    let search_arg = format!("ytsearch1:{query}");
+    let search_arg = format!("ytsearch3:{query}");
     let mut cmd = Command::new(&ytdlp);
     cmd.args([
         "--no-playlist",
+        "--max-downloads",
+        "1",
         "--extract-audio",
         "--audio-format",
         "mp3",
         "--audio-quality",
         "0",
         "--match-filter",
-        "duration >= 90 & duration <= 540",
+        "duration >= 110 & duration <= 480",
+        "--reject-title",
+        "(?i)(making|behind the scenes|interview|reaction|trailer|teaser|status|8d audio|slowed|reverb|jukebox|full album|nonstop|mashup|karaoke|instrumental cover|tutorial)",
         "--restrict-filenames",
         "--no-overwrites",
         "--print",
@@ -545,12 +570,20 @@ fn download_track_via_ytdlp(query: &str, out_dir: &Path) -> Result<Option<PathBu
         .map_err(|e| format!("failed to launch '{ytdlp}': {e} (install yt-dlp & ffmpeg)"))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let brief = stderr
+        // yt-dlp exits with status 101 when `--max-downloads 1` cleanly finishes after 1 file!
+        let stdout_check = String::from_utf8_lossy(&output.stdout);
+        let downloaded_ok = stdout_check
             .lines()
-            .last()
-            .unwrap_or("yt-dlp exited with non-zero status");
-        return Err(format!("yt-dlp error: {brief}"));
+            .rev()
+            .any(|l| !l.trim().is_empty() && PathBuf::from(l.trim()).exists());
+        if !downloaded_ok {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let brief = stderr
+                .lines()
+                .last()
+                .unwrap_or("yt-dlp exited with non-zero status");
+            return Err(format!("yt-dlp error: {brief}"));
+        }
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -619,9 +652,10 @@ pub fn load_local_crate(dir: &Path, target_energy: f32) -> Result<Vec<LoadedTrac
         ));
     }
 
+    let stems_root = PathBuf::from("audio").join("stems");
     let mut loaded = Vec::new();
     for path in files {
-        match load_and_analyze_file(&path, None) {
+        match load_track_with_stems(&path, &stems_root, None) {
             Ok(track) => loaded.push(track),
             Err(err) => eprintln!("Skipping {}: {err}", path.display()),
         }

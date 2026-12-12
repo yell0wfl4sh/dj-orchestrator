@@ -7,6 +7,8 @@ use std::time::Duration;
 use dj_audio::mixer::{
     AutoDjEngine, DeckSnapshot, MixerSnapshot, QueuedTrackInfo, TransitionPhase,
 };
+use dj_audio::stems::{ArrangementSection, StemGains, StemWaveforms};
+use dj_core::deck::DeckId;
 use dj_curator::{MoodProfile, PrefetchState, UpcomingTrack};
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +45,11 @@ struct UiDeck {
     mix_out_secs: Option<f64>,
     playing: bool,
     looping: bool,
+    has_stems: bool,
+    stem_gains: StemGains,
+    stem_mutes: [bool; 4],
+    sections: Vec<ArrangementSection>,
+    stem_waveforms: Option<StemWaveforms>,
     sub: f32,
     low_mid: f32,
     mid: f32,
@@ -88,6 +95,8 @@ struct UiStatePayload {
     phase: String,
     phase_code: &'static str,
     transition_kind: String,
+    transition_strategy: String,
+    key_compatibility: f32,
     transition_reason: String,
     transition_progress: f32,
     cruise_elapsed_secs: f64,
@@ -124,6 +133,12 @@ struct MoodRequest {
 #[derive(Debug, Deserialize)]
 struct BedRequest {
     intensity: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct StemMuteRequest {
+    deck: String,
+    stem: usize,
 }
 
 /// Starts the loopback-only HTTP + 30fps SSE Web UI server on `127.0.0.1:<port>`.
@@ -209,6 +224,30 @@ fn handle_client(mut stream: TcpStream, booth: Arc<Mutex<BoothControl>>) {
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"invalid intensity"}"#,
+                );
+            }
+        }
+        ("POST", "/api/stem-mute") => {
+            if let Ok(req) = serde_json::from_str::<StemMuteRequest>(&body) {
+                let deck_id = if req.deck.eq_ignore_ascii_case("B") {
+                    DeckId::B
+                } else {
+                    DeckId::A
+                };
+                let mut muted = false;
+                if let Ok(ctx) = booth.lock() {
+                    if let Ok(mut eng) = ctx.engine.lock() {
+                        muted = eng.toggle_deck_stem_mute(deck_id, req.stem);
+                    }
+                }
+                let resp = format!(r#"{{"ok":true,"muted":{muted}}}"#);
+                write_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
+            } else {
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"invalid stem mute payload"}"#,
                 );
             }
         }
@@ -395,6 +434,8 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
         phase: snap.phase.to_string(),
         phase_code,
         transition_kind: snap.transition_kind.to_string(),
+        transition_strategy: snap.transition_strategy.to_string(),
+        key_compatibility: snap.key_compatibility,
         transition_reason: snap.transition_reason,
         transition_progress: snap.transition_progress,
         cruise_elapsed_secs: snap.cruise_elapsed_secs,
@@ -449,6 +490,11 @@ fn map_deck(d: &DeckSnapshot) -> UiDeck {
         mix_out_secs: d.mix_out_secs,
         playing: d.playing,
         looping: d.looping,
+        has_stems: d.has_stems,
+        stem_gains: d.stem_gains,
+        stem_mutes: d.stem_mutes,
+        sections: d.sections.clone(),
+        stem_waveforms: d.stem_waveforms.clone(),
         sub: d.bands.sub,
         low_mid: d.bands.low_mid,
         mid: d.bands.mid,
