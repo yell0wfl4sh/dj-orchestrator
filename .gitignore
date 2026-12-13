@@ -17,6 +17,7 @@ __pycache__/
 *.wav
 *.flac
 *.mp3
+!site/audio/club-loop.mp3
 *.aiff
 *.m4a
 
