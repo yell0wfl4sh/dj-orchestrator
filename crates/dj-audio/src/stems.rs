@@ -6,12 +6,12 @@ use std::sync::Arc;
 use dj_core::track::{CamelotKey, CamelotMode, CueKind, CuePoint};
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::TrackAnalysis;
+use crate::analysis::{compute_club_telemetry, compute_unified_loudness_gain, TrackAnalysis};
 use crate::deck_player::LoadedTrack;
 use crate::io::{decode_audio_file, load_and_analyze_file};
 use crate::{AudioBuffer, AudioError, AudioResult};
 
-/// Four studio-separated Demucs stems for true FL-Studio mixing and live techno remixing.
+/// Four studio-separated Demucs stems for stem-aware mixing and clean transition isolation.
 #[derive(Debug, Clone)]
 pub struct StemBuffers {
     pub drums: Arc<AudioBuffer>,
@@ -27,11 +27,11 @@ pub struct StemGains {
     pub bass: f32,
     pub vocals: f32,
     pub other: f32,
-    /// When `true`, applies a steep 24 dB/oct 340 Hz HPF to `drums` ONLY — keeping crisp
-    /// hi-hat/dhol/tabla spice while 100% eliminating original kick & boxy low snare clash!
+    /// When `true`, smoothly crossfades in a 24 dB/oct 160 Hz HPF on `drums` ONLY
+    /// (used only when explicitly carving kicks during transitions or auxiliary drum mode).
     pub drums_kick_cut: bool,
-    /// When `true`, applies a steep 24 dB/oct 135 Hz HPF to `bass` ONLY — keeping funky
-    /// 140–500 Hz harmonic bassline notes while leaving `<135 Hz` 100% clean for our 909 + rumble!
+    /// When `true`, smoothly crossfades in a 12 dB/oct 110 Hz HPF on `bass` ONLY
+    /// to preserve sub-bass mutex during overlapping blends.
     pub bass_sub_cut: bool,
 }
 
@@ -65,7 +65,7 @@ impl Default for StemGains {
     }
 }
 
-/// A structural arrangement block shown in the FL-Studio Playlist / Arrangement Viewer.
+/// A structural arrangement block shown in the stem timeline viewer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArrangementSection {
     pub label: String,
@@ -75,7 +75,7 @@ pub struct ArrangementSection {
     pub end_secs: f64,
 }
 
-/// Downsampled 160-point per-stem waveform envelopes for rendering FL-Studio stem lanes in the UI.
+/// Downsampled 160-point per-stem waveform envelopes for rendering stem lanes in the UI.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StemWaveforms {
     pub drums: Vec<f32>,
@@ -101,9 +101,8 @@ impl BeatGrid {
         }
     }
 
-    /// Computes a rock-steady studio global BPM from the trimmed median of multi-bar beat spans
-    /// (`16`-beat spans when available, else `8`-beat spans), eliminating librosa hop quantization
-    /// bias (e.g. `117.45 -> 118.00`) and single-beat transient jitter!
+    /// Computes a rock-steady global BPM from the trimmed median of multi-bar beat spans
+    /// (`16`-beat spans when available, else `8`-beat spans), eliminating frame-hop quantization bias.
     pub fn effective_bpm(&self) -> f32 {
         let span = if self.beat_times.len() >= 20 {
             16
@@ -127,7 +126,6 @@ impl BeatGrid {
             return self.fallback_bpm.clamp(55.0, 200.0);
         }
         bpms.sort_by(|a, b| a.total_cmp(b));
-        // Trimmed mean over the middle 40% around the median for sub-0.02 BPM precision.
         let n = bpms.len();
         let lo = (n * 3) / 10;
         let hi = ((n * 7) / 10).max(lo + 1).min(n);
@@ -135,13 +133,12 @@ impl BeatGrid {
         (sum / (hi - lo) as f32).clamp(55.0, 200.0)
     }
 
-    /// Computes standard deviation of beat intervals (ms) across the track's body to detect
-    /// live human-drummer swing/rubato grooves (e.g. vintage 1970s recordings) vs quantized grids.
+    /// Computes standard deviation of beat intervals (ms) across the track body to distinguish
+    /// live unquantized recordings from quantized electronic grids.
     pub fn tempo_jitter_ms(&self) -> f32 {
         if self.beat_times.len() < 16 {
             return 0.0;
         }
-        // Sample middle 60% of beats to avoid intro/outro silence
         let lo = self.beat_times.len() / 5;
         let hi = (self.beat_times.len() * 4) / 5;
         if hi <= lo + 4 {
@@ -175,7 +172,6 @@ impl BeatGrid {
             );
         }
 
-        // Binary search the beat interval containing `pos_secs`.
         let idx = match self.beat_times.binary_search_by(|t| t.total_cmp(&pos_secs)) {
             Ok(i) => i,
             Err(0) => {
@@ -221,7 +217,7 @@ impl BeatGrid {
         best_t
     }
 
-    /// Snaps `pos_secs` to the nearest exact tracked beat timestamp matching `target_beat_in_bar` (`0..=3`).
+    /// Snaps `pos_secs` to the nearest tracked beat timestamp matching `target_beat_in_bar` (`0..=3`).
     pub fn snap_to_beat_in_bar(&self, pos_secs: f64, target_beat_in_bar: u8) -> f64 {
         let off = (target_beat_in_bar as usize) % 4;
         if self.beat_times.len() < 8 {
@@ -279,13 +275,25 @@ struct StemAnalysisJson {
     bpm: f32,
     first_beat_secs: f64,
     beat_times: Vec<f64>,
+    #[serde(default)]
+    bar_times: Vec<f64>,
     key_camelot: String,
     chroma: Vec<f32>,
     energy: f32,
-    rms_db: f32,
-    auto_gain: f32,
+    #[serde(default)]
     vocal_density: f32,
+    #[serde(default)]
     kick_dominance: f32,
+    #[serde(default)]
+    sub_to_mid_db: Option<f32>,
+    #[serde(default)]
+    low_mono_corr: Option<f32>,
+    #[serde(default)]
+    four_on_floor_score: Option<f32>,
+    #[serde(default)]
+    harmonic_rigidity: Option<f32>,
+    #[serde(default)]
+    sub_rumble_ratio: Option<f32>,
     pick_in_secs: f64,
     drop_secs: f64,
     clean_loop_secs: f64,
@@ -329,8 +337,7 @@ pub fn find_stem_analyzer() -> Option<(PathBuf, PathBuf)> {
     Some((python, script))
 }
 
-/// Fast pure-Rust lookup for already-cached v3 4-stem directories (avoids spawning Python/PyTorch
-/// at all when a song's stems are already on disk -> zero CPU/GPU spike during live playback!).
+/// Fast pure-Rust lookup for already-cached v5 4-stem directories.
 fn find_cached_stem_dir(audio_path: &Path, stems_root: &Path) -> Option<PathBuf> {
     let target_name = audio_path.file_name()?.to_str()?;
     let entries = fs::read_dir(stems_root).ok()?;
@@ -351,7 +358,7 @@ fn find_cached_stem_dir(audio_path: &Path, stems_root: &Path) -> Option<PathBuf>
         }
         if let Ok(text) = fs::read_to_string(&meta) {
             if let Ok(parsed) = serde_json::from_str::<StemAnalysisJson>(&text) {
-                if parsed.version >= 4 && parsed.source_file == target_name {
+                if parsed.version >= 5 && parsed.source_file == target_name {
                     return Some(dir);
                 }
             }
@@ -360,21 +367,84 @@ fn find_cached_stem_dir(audio_path: &Path, stems_root: &Path) -> Option<PathBuf>
     None
 }
 
-/// Separates (or loads from cache) real Demucs 4 stems + high-precision drum-stem beatgrid
-/// for `audio_path`, falling back cleanly to pure-Rust stereo analysis if Demucs isn't available.
+/// Reads only lightweight cached v5 `analysis.json` telemetry for `audio_path` without
+/// decoding any PCM or stem WAVs into RAM (ideal for large low-memory 24/7 radio crates).
+pub fn read_cached_analysis_summary(audio_path: &Path, stems_root: &Path) -> Option<TrackAnalysis> {
+    let dir = find_cached_stem_dir(audio_path, stems_root)?;
+    let text = fs::read_to_string(dir.join("analysis.json")).ok()?;
+    let parsed: StemAnalysisJson = serde_json::from_str(&text).ok()?;
+    if parsed.version < 5 {
+        return None;
+    }
+
+    let beat_grid = BeatGrid {
+        beat_times: parsed.beat_times,
+        fallback_bpm: parsed.bpm,
+        first_beat_secs: parsed.first_beat_secs,
+    };
+    let true_bpm = beat_grid.effective_bpm();
+    let bar_times: Vec<f64> = if !parsed.bar_times.is_empty() {
+        parsed.bar_times
+    } else {
+        beat_grid.beat_times.iter().step_by(4).copied().collect()
+    };
+    let mut chroma = [0.0_f32; 12];
+    for (i, &val) in parsed.chroma.iter().take(12).enumerate() {
+        chroma[i] = val;
+    }
+    let first_beat_secs = beat_grid
+        .beat_times
+        .first()
+        .copied()
+        .unwrap_or(parsed.first_beat_secs);
+    let key = parse_camelot(&parsed.key_camelot);
+    let cues = vec![
+        CuePoint::new("PickIn", CueKind::Intro, parsed.pick_in_secs),
+        CuePoint::new("Drop", CueKind::Drop, parsed.drop_secs),
+        CuePoint::new("CleanLoop", CueKind::HotCue(1), parsed.clean_loop_secs),
+        CuePoint::new("MixOut", CueKind::MixOut, parsed.mix_out_secs),
+    ];
+
+    Some(TrackAnalysis {
+        bpm: true_bpm,
+        first_beat_secs,
+        bar_times,
+        key,
+        chroma,
+        vocal_density: parsed.vocal_density,
+        kick_dominance: parsed.kick_dominance,
+        sub_to_mid_db: parsed.sub_to_mid_db.unwrap_or(8.0),
+        low_mono_corr: parsed.low_mono_corr.unwrap_or(0.95),
+        four_on_floor_score: parsed.four_on_floor_score.unwrap_or(0.75),
+        harmonic_rigidity: parsed.harmonic_rigidity.unwrap_or(0.55),
+        sub_rumble_ratio: parsed.sub_rumble_ratio.unwrap_or(0.45),
+        energy: parsed.energy,
+        rms_db: -11.5,
+        auto_gain: 1.0,
+        pick_in_secs: parsed.pick_in_secs,
+        drop_secs: parsed.drop_secs,
+        mix_out_secs: parsed.mix_out_secs,
+        clean_loop_secs: parsed.clean_loop_secs,
+        bar_vocal_level: parsed.bar_vocals,
+        bar_kick_level: parsed.bar_drums,
+        bar_is_chorus: parsed.bar_is_chorus,
+        cues,
+    })
+}
+
+/// Separates (or loads from cache) Demucs 4 stems + beatgrid for `audio_path`, falling back
+/// cleanly to pure-Rust stereo analysis if Demucs isn't available.
 pub fn load_track_with_stems(
     audio_path: &Path,
     stems_root: &Path,
     title_override: Option<String>,
 ) -> AudioResult<LoadedTrack> {
-    // 1) Instant pure-Rust cache hit — zero Python / GPU startup!
     if let Some(cached_dir) = find_cached_stem_dir(audio_path, stems_root) {
         if let Ok(track) = load_from_stem_dir(&cached_dir, audio_path, title_override.clone()) {
             return Ok(track);
         }
     }
 
-    // 2) Otherwise invoke GPU Demucs stem separator at below-normal OS priority.
     if let Some((python, script)) = find_stem_analyzer() {
         match run_stem_analyzer(&python, &script, audio_path, stems_root) {
             Ok(stem_dir) => {
@@ -402,7 +472,6 @@ fn run_stem_analyzer(
         .arg(audio_path)
         .arg("--out-dir")
         .arg(stems_root)
-        // Limit background CPU threads so live audio & UI NEVER experience CPU starvation!
         .env("OMP_NUM_THREADS", "2")
         .env("MKL_NUM_THREADS", "2")
         .env("OPENBLAS_NUM_THREADS", "2");
@@ -410,11 +479,9 @@ fn run_stem_analyzer(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // BELOW_NORMAL_PRIORITY_CLASS (0x00004000) keeps background Demucs silky-non-intrusive!
         cmd.creation_flags(0x0000_4000);
     }
 
-    // Ensure WinGet ffmpeg is visible to librosa/audioread when decoding MP3s on Windows.
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         let packages = PathBuf::from(&local_app)
             .join("Microsoft")
@@ -488,7 +555,6 @@ pub fn load_from_stem_dir(
     let vocals = Arc::new(decode_audio_file(&stem_dir.join("vocals.wav"))?);
     let other = Arc::new(decode_audio_file(&stem_dir.join("other.wav"))?);
 
-    // Build summed stereo reference buffer (matching min length across all 4 stems).
     let n = drums
         .frames
         .len()
@@ -509,8 +575,6 @@ pub fn load_from_stem_dir(
     let full_buf = AudioBuffer::new(drums.sample_rate, mixed);
     let duration_secs = full_buf.duration_secs();
 
-    // Preserve exact transient-snapped `beat_times` so the live 909 kick hits at 0 ms precision
-    // even on breathing 1970s live drummers, while deck playback stays 100% constant at `true_bpm`!
     let mut beat_grid = BeatGrid {
         beat_times: parsed.beat_times,
         fallback_bpm: parsed.bpm,
@@ -519,21 +583,27 @@ pub fn load_from_stem_dir(
     let true_bpm = beat_grid.effective_bpm();
     beat_grid.fallback_bpm = true_bpm;
 
-    // Active-body loudness normalization (-14.5 dBFS RMS target with p99 peak headroom guard)
-    // so quiet vintage masters (e.g. 1994 video rips) and modern loud masters sit at identical
-    // perceived loudness while leaving clean headroom underneath the 909 kick & Berlin rumble!
-    let (active_rms_db, active_auto_gain) = compute_active_body_gain(
-        &full_buf,
-        parsed.pick_in_secs,
-        parsed.mix_out_secs,
-        parsed.rms_db,
-        parsed.auto_gain,
-    );
+    // Persist exact tracked bar timestamps for zero-drift `bar_index_at`.
+    let bar_times: Vec<f64> = if !parsed.bar_times.is_empty() {
+        parsed.bar_times
+    } else {
+        beat_grid.beat_times.iter().step_by(4).copied().collect()
+    };
+
+    let (active_rms_db, active_auto_gain) =
+        compute_unified_loudness_gain(&full_buf, parsed.pick_in_secs, parsed.mix_out_secs);
 
     let mut chroma = [0.0_f32; 12];
     for (i, &val) in parsed.chroma.iter().take(12).enumerate() {
         chroma[i] = val;
     }
+
+    let first_beat_secs = beat_grid
+        .beat_times
+        .first()
+        .copied()
+        .unwrap_or(parsed.first_beat_secs);
+    let fallback_tel = compute_club_telemetry(&full_buf, true_bpm, first_beat_secs, &chroma);
 
     let key = parse_camelot(&parsed.key_camelot);
     let cues = vec![
@@ -545,15 +615,23 @@ pub fn load_from_stem_dir(
 
     let analysis = TrackAnalysis {
         bpm: true_bpm,
-        first_beat_secs: beat_grid
-            .beat_times
-            .first()
-            .copied()
-            .unwrap_or(parsed.first_beat_secs),
+        first_beat_secs,
+        bar_times,
         key,
         chroma,
         vocal_density: parsed.vocal_density,
         kick_dominance: parsed.kick_dominance,
+        sub_to_mid_db: parsed.sub_to_mid_db.unwrap_or(fallback_tel.sub_to_mid_db),
+        low_mono_corr: parsed.low_mono_corr.unwrap_or(fallback_tel.low_mono_corr),
+        four_on_floor_score: parsed
+            .four_on_floor_score
+            .unwrap_or(fallback_tel.four_on_floor_score),
+        harmonic_rigidity: parsed
+            .harmonic_rigidity
+            .unwrap_or(fallback_tel.harmonic_rigidity),
+        sub_rumble_ratio: parsed
+            .sub_rumble_ratio
+            .unwrap_or(fallback_tel.sub_rumble_ratio),
         energy: parsed.energy,
         rms_db: active_rms_db,
         auto_gain: active_auto_gain,
@@ -595,51 +673,4 @@ pub fn load_from_stem_dir(
         sections: parsed.sections,
         stem_waveforms: Some(parsed.stem_waveforms),
     })
-}
-
-fn compute_active_body_gain(
-    buf: &AudioBuffer,
-    pick_in_secs: f64,
-    mix_out_secs: f64,
-    fallback_rms_db: f32,
-    fallback_gain: f32,
-) -> (f32, f32) {
-    if buf.frames.is_empty() || buf.sample_rate == 0 {
-        return (fallback_rms_db, fallback_gain);
-    }
-    let sr = f64::from(buf.sample_rate);
-    let mut s0 = (pick_in_secs.max(0.0) * sr) as usize;
-    let mut s1 = (mix_out_secs.max(0.0) * sr) as usize;
-    s0 = s0.min(buf.frames.len());
-    s1 = s1.min(buf.frames.len());
-    if s1 <= s0 + (buf.sample_rate as usize * 6) {
-        s0 = 0;
-        s1 = buf.frames.len();
-    }
-
-    let slice = &buf.frames[s0..s1];
-    let mut sum_sq = 0.0_f64;
-    // Sample every 16th frame for fast p99 peak estimation
-    let mut peaks = Vec::with_capacity(slice.len() / 16 + 1);
-    for (idx, &[l, r]) in slice.iter().enumerate() {
-        let m = 0.5 * (f64::from(l) + f64::from(r));
-        sum_sq += m * m;
-        if idx % 16 == 0 {
-            peaks.push(l.abs().max(r.abs()));
-        }
-    }
-    let rms = (sum_sq / slice.len().max(1) as f64).sqrt().max(1e-6) as f32;
-    let rms_db = 20.0 * rms.log10();
-
-    // Target -14.5 dBFS RMS (~0.188 linear) so song + 909 kick + rumble stay cleanly below limiter!
-    let target_rms = 0.188_f32;
-    let mut gain = (target_rms / rms).clamp(0.40, 3.60);
-
-    if !peaks.is_empty() {
-        peaks.sort_by(|a, b| a.total_cmp(b));
-        let p99 = peaks[(peaks.len() * 99) / 100].max(1e-4);
-        let peak_cap = 0.84 / p99;
-        gain = gain.min(peak_cap).clamp(0.40, 3.60);
-    }
-    (rms_db, gain)
 }

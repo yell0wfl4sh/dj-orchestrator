@@ -448,7 +448,7 @@
     letter-spacing: 0.08em;
   }
 
-  /* 4-STAGE KI/KI + FL CHOREOGRAPHY RIBBON */
+  /* 4-STAGE CLUB TRANSITION CHOREOGRAPHY RIBBON */
   .choreo-ribbon {
     margin-top: 10px;
     width: min(640px, 92vw);
@@ -828,8 +828,8 @@
       <div class="brand">
         <span id="liveDot" class="live-dot"></span>
         <span class="brand-title">DJ // ORCHESTRATOR</span>
-        <button id="moodPill" class="mood-pill" title="Active mood">techno-bollywood</button>
-        <span id="sourcePill" class="source-pill" title="Song source mode from rules.md">ORIGINALS → LIVE REMIX</span>
+        <button id="moodPill" class="mood-pill" title="Active mood">amsterdam-acid</button>
+        <span id="sourcePill" class="source-pill" title="Track source mode from rules.md">CLUB ORIGINALS</span>
       </div>
 
       <div class="clock-cluster">
@@ -850,14 +850,14 @@
       </div>
 
       <div class="controls">
-        <button id="btnMix" class="btn btn-mix zen-hide" title="Trigger Seamless FL + Drop-Synced transition (M)">Mix Now</button>
-        <button id="btnSurprise" class="btn btn-surprise zen-hide" title="Trigger Wordplay Vocal-Echo Surprise Pivot (S)">Surprise</button>
+        <button id="btnMix" class="btn btn-mix zen-hide" title="Trigger beat-locked phrase transition (M)">Mix Now</button>
+        <button id="btnSurprise" class="btn btn-surprise zen-hide" title="Trigger Beat-1 contrast quick-cut (S)">Quick Cut</button>
         <button id="btnPause" class="btn zen-hide">Pause</button>
-        <label class="bed-control zen-hide" title="Smart Live 909 Kick + Berlin Rumble drive over original tracks (0% = raw original, 75%+ = full techno remix)">
-          KICK DRIVE
-          <input id="bedSlider" type="range" min="0" max="100" value="72" />
+        <label class="bed-control zen-hide" title="Optional auxiliary 909 kick reinforcement (0% = untouched club masters)">
+          AUX 909
+          <input id="bedSlider" type="range" min="0" max="100" value="0" />
         </label>
-        <button id="btnFl" class="btn btn-fl zen-hide" title="Toggle expanded FL-Studio 4-Stem Arrangement Breakdown Viewer (L)">FL Studio</button>
+        <button id="btnFl" class="btn btn-fl zen-hide" title="Toggle expanded 4-Stem Arrangement Breakdown Viewer (L)">Stems View</button>
         <button id="btnZen" class="btn btn-zen" title="Toggle hypnotic Zen mode (Z)">Zen</button>
       </div>
     </header>
@@ -869,15 +869,15 @@
         <div id="npTitle" class="np-title">Connecting to live booth...</div>
         <div id="npMeta" class="np-meta">Waiting for audio stream</div>
         <div id="brainLine" class="brain-line">Honoring rules.md...</div>
-        <div id="kickTelemetry" class="kick-telemetry">SMART 909 KICK + RUMBLE STANDBY</div>
-        <div style="margin-top:4px;"><span id="strategyPill" class="strategy-pill">HARMONIC MELODY BLEND</span></div>
+        <div id="kickTelemetry" class="kick-telemetry">MASTERED CLUB LOW-END • ELLIPTICAL &lt;120Hz SUB MONO</div>
+        <div style="margin-top:4px;"><span id="strategyPill" class="strategy-pill">PHRASE BASS SWAP</span></div>
       </div>
 
       <div class="choreo-ribbon" id="choreoRibbon">
-        <div class="stage-step" id="st-tease">1 • TEASE BG</div>
-        <div class="stage-step" id="st-loop">2 • FL KICK LOOP</div>
-        <div class="stage-step" id="st-swap">3 • DROP SWAP</div>
-        <div class="stage-step" id="st-ride">4 • ECHO RIDE</div>
+        <div class="stage-step" id="st-tease">1 • TEASE IN</div>
+        <div class="stage-step" id="st-loop">2 • PHRASE BLEND</div>
+        <div class="stage-step" id="st-swap">3 • BASS SWAP</div>
+        <div class="stage-step" id="st-ride">4 • RIDE OUT</div>
       </div>
     </section>
 
@@ -1262,7 +1262,7 @@
     document.getElementById('moodPill').textContent = s.mood_slug;
     const srcPill = document.getElementById('sourcePill');
     srcPill.textContent = s.source_mode === 'originals'
-      ? 'ORIGINALS → LIVE REMIX'
+      ? 'CLUB ORIGINALS'
       : (s.source_mode || 'originals').toUpperCase();
     document.getElementById('bpmVal').textContent = s.master_bpm.toFixed(1);
     document.getElementById('barVal').textContent = `BAR ${String(s.bar).padStart(3, '0')}`;
@@ -1286,13 +1286,16 @@
 
     const kickTel = document.getElementById('kickTelemetry');
     if (s.pre_drop_cut_active) {
-      kickTel.textContent = 'PRE-DROP TENSION CUT — KICK PULLED FOR DROP IMPACT!';
+      kickTel.textContent = 'PRE-DROP TENSION CUT — SUB CLEARED FOR BEAT-1 IMPACT';
       kickTel.classList.add('tension');
     } else if (s.smart_kick_enabled && s.techno_bed_level > 0.02) {
-      kickTel.textContent = `LIVE 909 KICK + BERLIN RUMBLE ${Math.round(s.techno_bed_level * 100)}% • SUB CARVE -${Math.round((s.sub_carve_pct || 0) * 100)}% • FL SIDECHAIN ${Math.round((s.sidechain_pct || 0) * 100)}%`;
+      kickTel.textContent = `AUX 909 KICK ${Math.round(s.techno_bed_level * 100)}% • SUB CARVE -${Math.round((s.sub_carve_pct || 0) * 100)}% • SIDECHAIN ${Math.round((s.sidechain_pct || 0) * 100)}%`;
+      kickTel.classList.remove('tension');
+    } else if ((s.mud_dip_db || 0) < -0.1) {
+      kickTel.textContent = `DUAL-DECK OVERLAP • 220Hz MUD DIP ${(s.mud_dip_db || 0).toFixed(1)} dB • <120Hz MONO SUB LOCKED`;
       kickTel.classList.remove('tension');
     } else {
-      kickTel.textContent = 'RAW ORIGINAL AUDIO (drag KICK DRIVE up to inject live 909 kicks)';
+      kickTel.textContent = 'MASTERED CLUB AUDIO • <120Hz ELLIPTICAL SUB MONO LOCKED';
       kickTel.classList.remove('tension');
     }
 
@@ -1307,37 +1310,37 @@
     secondaryHue += ((targetSec - secondaryHue + 540) % 360 - 180) * 0.08;
 
     document.getElementById('npEyebrow').textContent = isMixing
-      ? `${s.transition_kind} • ${s.phase} • PAD ${Math.round((s.harmonic_pad_level || 0) * 100)}% • 909 ${Math.round(s.techno_bed_level * 100)}%`
+      ? `${s.transition_strategy} • ${s.phase} • MUD ${(s.mud_dip_db || 0).toFixed(1)}dB`
       : `ON AIR • ${s.active_deck.toUpperCase()} • TRACK #${s.tracks_played}`;
     document.getElementById('npTitle').textContent = activeDeck.title || 'Loading first track...';
 
-    const budgetRem = Math.max(0, (s.cruise_budget_secs || 60) - (s.cruise_elapsed_secs || 0));
+    const budgetRem = Math.max(0, (s.cruise_budget_secs || 150) - (s.cruise_elapsed_secs || 0));
     document.getElementById('npMeta').textContent = isMixing && otherDeck.title
       ? `Blending with → ${otherDeck.title}`
-      : `${activeDeck.key || '--'} • Next intelligent mix in ~${fmtTime(budgetRem)} (${activeDeck.lyrics_heavy ? 'lyrics-heavy short window' : 'club pacing'})`;
+      : `${activeDeck.key || '--'} • Next phrase mix in ~${fmtTime(budgetRem)} (${activeDeck.lyrics_heavy ? 'vocal pacing' : 'club pacing'})`;
     document.getElementById('brainLine').textContent = s.transition_reason || 'Honoring rules.md';
     document.getElementById('rulesChip').textContent = s.rules_summary || 'rules.md';
     const stratEl = document.getElementById('strategyPill');
     if (stratEl) {
-      const strat = s.transition_strategy || 'HARMONIC MELODY BLEND';
+      const strat = s.transition_strategy || 'PHRASE BASS SWAP';
       const kc = Math.round((s.key_compatibility ?? 1.0) * 100);
       stratEl.textContent = isMixing
-        ? `FL STRATEGY: ${strat} (${kc}% KEY MATCH)`
-        : `FL STUDIO 4-STEM ENGINE • ${strat}`;
-      stratEl.classList.toggle('bridge', strat.includes('DRUM-BRIDGE'));
+        ? `ROUTER: ${strat} (${kc}% KEY MATCH)`
+        : `4-STEM CLUB ENGINE • ${strat}`;
+      stratEl.classList.toggle('bridge', strat.includes('DISSOLVE') || strat.includes('CUT'));
     }
 
     // 4-Stage Choreography Ribbon
-    const isWordplay = s.transition_kind === 'WORDPLAY SURPRISE' || s.phase_code === 'WORDPLAY';
-    document.getElementById('st-loop').textContent = isWordplay ? '2 • VOCAL ECHO PIVOT' : '2 • FL KICK LOOP';
-    document.getElementById('st-swap').textContent = isWordplay ? '3 • SURPRISE DROP' : '3 • DROP SWAP';
+    const isCut = s.transition_kind === 'CONTRAST CUT' || s.phase_code === 'QUICK_CUT';
+    document.getElementById('st-loop').textContent = isCut ? '2 • QUICK CUT PREP' : '2 • PHRASE BLEND';
+    document.getElementById('st-swap').textContent = isCut ? '3 • BEAT-1 CUT' : '3 • BASS SWAP';
     const stages = [
       ['st-tease', 'TEASE', 1],
-      ['st-loop', isWordplay ? 'WORDPLAY' : 'FL_LOOP', 2],
+      ['st-loop', isCut ? 'QUICK_CUT' : 'PHRASE_BLEND', 2],
       ['st-swap', 'BASS_SWAP', 3],
       ['st-ride', 'ECHO_RIDE', 4]
     ];
-    const orderMap = { CRUISING: 0, TEASE: 1, FL_LOOP: 2, WORDPLAY: 2, BASS_SWAP: 3, ECHO_RIDE: 4 };
+    const orderMap = { CRUISING: 0, TEASE: 1, PHRASE_BLEND: 2, QUICK_CUT: 2, BASS_SWAP: 3, ECHO_RIDE: 4 };
     const curRank = orderMap[s.phase_code] || 0;
     for (const [id, code, rank] of stages) {
       const el = document.getElementById(id);
@@ -1486,15 +1489,15 @@
   connectStream();
 
   // =========================================================================
-  // 60 FPS HYPNOTIC SACRED-GEOMETRY + ACID-TRANCE VISUALIZER
+  // 60 FPS HYPNOTIC CLUB TUNNEL + ACID RING VISUALIZER
   // =========================================================================
   function renderFrame() {
     requestAnimationFrame(renderFrame);
 
     const m = state?.meters || { sub: 0.15, mid: 0.1, high: 0.1, rms: 0.12, peak: 0.15, waveform: [] };
-    const bpm = state?.master_bpm || 132;
+    const bpm = state?.master_bpm || 136;
     const beatPhase = state?.beat_phase || 0;
-    const isLooping = state?.phase_code === 'FL_LOOP' || state?.phase_code === 'WORDPLAY' || state?.phase_code === 'BASS_SWAP';
+    const isLooping = state?.phase_code === 'PHRASE_BLEND' || state?.phase_code === 'QUICK_CUT' || state?.phase_code === 'BASS_SWAP';
     const isMixing = state && state.phase_code !== 'CRUISING';
 
     smoothSub += (m.sub - smoothSub) * 0.24;
@@ -1529,7 +1532,7 @@
     ctx.translate(cx, cy);
     ctx.globalCompositeOperation = 'lighter';
 
-    // 1) Infinite Hypnotic Yantra / Acid Tunnel Rings
+    // 1) Infinite Hypnotic Acid Tunnel Rings
     const ringCount = 15;
     const sides = isLooping ? 8 : 12;
     for (let i = 0; i < ringCount; i++) {

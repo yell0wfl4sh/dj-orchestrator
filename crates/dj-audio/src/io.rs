@@ -13,6 +13,7 @@ use symphonia::core::probe::Hint;
 
 use crate::analysis::analyze_buffer;
 use crate::deck_player::LoadedTrack;
+use crate::dsp::Biquad;
 use crate::mixer::AutoDjEngine;
 use crate::{AudioBuffer, AudioError, AudioResult, ENGINE_SAMPLE_RATE};
 
@@ -185,12 +186,25 @@ pub fn render_engine_to_buffer(engine: &mut AutoDjEngine, duration_secs: f64) ->
     AudioBuffer::new(ENGINE_SAMPLE_RATE, frames)
 }
 
-/// Synthesizes a musical Indian-raga + dhol-groove + 909-acid-techno track for testing & demos.
+#[inline]
+fn poly_blep(t: f32, dt: f32) -> f32 {
+    if t < dt {
+        let x = t / dt;
+        x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt;
+        x * x + x + x + 1.0
+    } else {
+        0.0
+    }
+}
+
+/// Synthesizes a band-limited international acid-techno demo track for testing and offline demos.
 ///
-/// Uses Bhairav / Phrygian-dominant Indian intervals over a punchy 4/4 kick, offbeat hats,
-/// syncopated dhol-like low-mid bounce, and shimmering trance arpeggio so beat-sync,
-/// FL kick-loops, and harmonic bass swaps are clearly audible!
-pub fn synth_kiki_desi_track(
+/// Uses a key-locked 909 kick, mono rolling sub-bassline in natural minor, PolyBLEP anti-aliased
+/// resonant acid sequence, and filtered 909 percussion so beat-sync, phrase locks, and sub-bass
+/// swaps can be audited cleanly with zero aliasing artifacts.
+pub fn synth_club_demo_track(
     bpm: f32,
     root_hz: f32,
     duration_secs: f64,
@@ -200,84 +214,115 @@ pub fn synth_kiki_desi_track(
     let total = (duration_secs * f64::from(ENGINE_SAMPLE_RATE)).round() as usize;
     let mut frames = Vec::with_capacity(total);
 
-    // Bhairav / Desi-trance modal ratios (1, b2, 3, 4, 5, b6, 7, 8)
-    const RAGA_RATIOS: [f32; 8] = [1.0, 1.0667, 1.25, 1.3333, 1.5, 1.6, 1.875, 2.0];
-    let beat_secs = 60.0 / bpm;
+    // Natural minor / Dorian club scale ratios (1, 2, b3, 4, 5, b6, b7, 8)
+    const MINOR_RATIOS: [f32; 8] = [1.0, 1.1225, 1.1892, 1.3348, 1.4983, 1.5874, 1.7818, 2.0];
+    let beat_secs = 60.0 / bpm.clamp(80.0, 180.0);
 
     let mut noise_state = pattern_seed.wrapping_mul(747_796_405).wrapping_add(28913);
+    let mut saw_phase = 0.0_f32;
+    let mut acid_lp = Biquad::lowpass(sr, 950.0, 2.2);
+    let mut hat_hp = Biquad::highpass(sr, 6_400.0, 0.8);
+    let mut hat_lp = Biquad::lowpass(sr, 11_500.0, 0.707);
+
+    // Fold kick pitch tightly into 54..68 Hz locked to root_hz
+    let mut kick_f0 = root_hz;
+    while kick_f0 > 72.0 {
+        kick_f0 *= 0.5;
+    }
+    while kick_f0 < 48.0 {
+        kick_f0 *= 2.0;
+    }
+    kick_f0 = kick_f0.clamp(52.0, 68.0);
 
     for i in 0..total {
         let t = i as f32 / sr;
         let beat_pos = t / beat_secs;
+        let bar_pos = beat_pos * 0.25;
         let beat_in_bar = (beat_pos as usize) % 4;
         let beat_frac = beat_pos.fract();
         let step16 = (beat_pos * 4.0) as usize;
         let step16_frac = (beat_pos * 4.0).fract();
-
-        // 1) Driving 909 kick on every quarter note
-        let kt = beat_frac * beat_secs;
-        let kick = if kt < 0.24 {
-            let p_env = (-kt * 40.0).exp();
-            let a_env = (-kt * 13.5).exp();
-            let ph = 2.0 * PI * (46.0 * kt + (120.0 / 40.0) * (1.0 - p_env));
-            (ph.sin() * a_env + (-kt * 280.0).exp() * 0.28).tanh() * 0.52
-        } else {
-            0.0
-        };
-
-        // 2) Syncopated Dhol / Tabla low-mid bounce (hits on 16th steps 0, 3, 6, 10, 14)
-        let dhol_hit = matches!(step16 % 16, 0 | 3 | 6 | 10 | 14);
         let st = step16_frac * (beat_secs * 0.25);
-        let dhol = if dhol_hit && st < 0.14 {
-            let df = if step16 % 16 == 3 || step16 % 16 == 10 {
-                235.0
-            } else {
-                165.0
-            };
-            (2.0 * PI * df * st).sin() * (-st * 28.0).exp() * 0.22
+
+        // 1) Mono club 909 kick on every quarter note
+        let kt = beat_frac * beat_secs;
+        let kick = if kt < (beat_secs * 0.42).min(0.22) {
+            let p_env = (-kt * 44.0).exp();
+            let a_env = (-kt * 14.5).exp();
+            let ph = 2.0 * PI * (kick_f0 * kt + (130.0 / 44.0) * (1.0 - p_env));
+            (ph.sin() * a_env * 1.18 + (-kt * 320.0).exp() * 0.22).tanh() * 0.56
         } else {
             0.0
         };
 
-        // 3) Hypnotic rolling offbeat bassline
-        let bass_idx = (step16 + pattern_seed as usize) % 4;
-        let bass_freq = root_hz * 0.25 * RAGA_RATIOS[if bass_idx == 3 { 4 } else { 0 }];
-        let bass_env = if beat_frac > 0.22 {
-            (-(beat_frac - 0.22) * 5.0).exp() * 0.20
-        } else {
-            0.0
+        // 2) Rolling mono offbeat sub-bassline ducked cleanly behind kick
+        let bass_deg = match (step16 + pattern_seed as usize) % 8 {
+            6 => 6,
+            7 => 4,
+            _ => 0,
         };
+        let mut bass_freq = root_hz * 0.25 * MINOR_RATIOS[bass_deg];
+        while bass_freq < 45.0 {
+            bass_freq *= 2.0;
+        }
+        while bass_freq > 105.0 {
+            bass_freq *= 0.5;
+        }
+        let bass_duck = if beat_frac < 0.24 {
+            0.0
+        } else {
+            ((beat_frac - 0.24) / 0.14).min(1.0)
+        };
+        let bass_env = bass_duck * (-((beat_frac - 0.24).max(0.0)) * 3.8).exp() * 0.28;
         let bass = (2.0 * PI * bass_freq * t).sin() * bass_env;
 
-        // 4) KI/KI Acid / Sitar-like Indian raga trance arp
-        let arp_idx = (step16 * 3 + pattern_seed as usize * 2) % RAGA_RATIOS.len();
-        let arp_freq = root_hz * RAGA_RATIOS[arp_idx];
-        let arp_env = (-st * 16.0).exp() * 0.14;
-        let saw = 2.0 * ((arp_freq * t).fract()) - 1.0;
-        let sine = (2.0 * PI * arp_freq * t).sin();
-        let lead = (saw * 0.45 + sine * 0.55) * arp_env;
+        // 3) Band-limited PolyBLEP resonant acid 303 sequence
+        let seq_idx = (step16 * 3 + pattern_seed as usize * 5) % MINOR_RATIOS.len();
+        let accent = matches!(step16 % 16, 0 | 3 | 6 | 11 | 14);
+        let acid_freq = (root_hz * 0.5 * MINOR_RATIOS[seq_idx]).clamp(90.0, 900.0);
+        let dt = (acid_freq / sr).clamp(0.0001, 0.45);
+        saw_phase += dt;
+        if saw_phase >= 1.0 {
+            saw_phase -= 1.0;
+        }
+        let saw_blep = (2.0 * saw_phase - 1.0) - poly_blep(saw_phase, dt);
+        if i % 64 == 0 {
+            let sweep = 0.5 - 0.5 * (2.0 * PI * (bar_pos / 8.0)).cos();
+            let env_boost = if accent { 1.55 } else { 1.0 };
+            let cutoff = (320.0 + 1_450.0 * sweep * env_boost).clamp(240.0, 3_600.0);
+            acid_lp.set_lowpass(sr, cutoff, if accent { 2.6 } else { 1.8 });
+        }
+        let acid_env =
+            (-st * if accent { 13.0 } else { 20.0 }).exp() * if accent { 0.19 } else { 0.11 };
+        let acid_f = acid_lp.process([saw_blep * acid_env, saw_blep * acid_env]);
 
-        // 5) Crisp offbeat hi-hat
+        // 4) Filtered 909 offbeat open hi-hat + crisp 16th closed hat
         noise_state ^= noise_state << 13;
         noise_state ^= noise_state >> 17;
         noise_state ^= noise_state << 5;
         let noise = ((noise_state as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
         let hat_t = ((beat_frac - 0.5).rem_euclid(1.0)) * beat_secs;
-        let hat = if hat_t < 0.10 {
-            noise * (-hat_t * 36.0).exp() * 0.08
+        let open_hat = if hat_t < 0.11 {
+            noise * (-hat_t * 32.0).exp() * 0.11
         } else {
             0.0
         };
+        let closed_hat = noise * (-st * 75.0).exp() * 0.035;
+        let hat = hat_lp.process(hat_hp.process([
+            (open_hat + closed_hat) * 0.94,
+            (open_hat + closed_hat) * 1.06,
+        ]));
 
-        // Subtle stereo panning on arp & dhol
+        // Keep sub (<120 Hz) strictly centered; pan acid & hats subtly for club width
         let pan = if beat_in_bar.is_multiple_of(2) {
-            0.65
+            0.58
         } else {
-            0.35
+            0.42
         };
-        let l = kick + bass + dhol * 0.9 + lead * pan + hat * 0.85;
-        let r = kick + bass + dhol * 1.1 + lead * (1.0 - pan) + hat * 1.15;
-        frames.push([l.clamp(-0.98, 0.98), r.clamp(-0.98, 0.98)]);
+        let mono_low = kick + bass;
+        let l = mono_low + acid_f[0] * pan + hat[0];
+        let r = mono_low + acid_f[1] * (1.0 - pan) + hat[1];
+        frames.push([l.clamp(-0.96, 0.96), r.clamp(-0.96, 0.96)]);
     }
 
     AudioBuffer::new(ENGINE_SAMPLE_RATE, frames)
@@ -286,8 +331,7 @@ pub fn synth_kiki_desi_track(
 /// Real-time speaker playback handle backed by `cpal` (enabled by the default `live-audio` feature).
 ///
 /// Uses a dedicated producer thread + ~370 ms stereo ring buffer + linear 48 kHz resampler so
-/// the real-time WASAPI/CoreAudio/ALSA callback NEVER blocks on UI/queue locks or suffers from
-/// zero-order-hold resampling grit!
+/// the real-time WASAPI/CoreAudio/ALSA callback never blocks on UI/queue locks.
 #[cfg(feature = "live-audio")]
 pub struct LiveAudioOutput {
     _stream: cpal::Stream,
@@ -378,13 +422,11 @@ impl LiveAudioOutput {
         let device_sr = default_cfg.sample_rate().0;
         let config: cpal::StreamConfig = default_cfg.into();
 
-        // ~370 ms lock-isolated stereo ring buffer absorbs any UI/queue/GPU jitter completely!
         const RING_CAP: usize = 16_384;
-        const TARGET_FILL: usize = 11_025; // ~250 ms pre-buffered headroom
+        const TARGET_FILL: usize = 11_025;
         let ring = Arc::new(Mutex::new(StereoRingBuffer::new(RING_CAP)));
         let running = Arc::new(AtomicBool::new(true));
 
-        // Pre-fill initial ~120 ms before starting the speaker stream so playback starts glitch-free.
         {
             let mut init_chunk = vec![[0.0_f32; 2]; 5_120];
             if let Ok(mut guard) = engine.lock() {
@@ -395,7 +437,6 @@ impl LiveAudioOutput {
             }
         }
 
-        // Dedicated producer thread renders 512-frame DSP blocks off the real-time audio callback.
         let prod_ring = Arc::clone(&ring);
         let prod_running = Arc::clone(&running);
         let producer = std::thread::Builder::new()
@@ -433,7 +474,6 @@ impl LiveAudioOutput {
             })
             .map_err(|e| AudioError::Playback(format!("spawn audio producer: {e}")))?;
 
-        // Clean linear-interpolating sample-rate converter (e.g. 44.1 kHz engine -> 48 kHz WASAPI).
         let ratio = f64::from(ENGINE_SAMPLE_RATE) / f64::from(device_sr.max(8_000));
         let mut frac_accum = 0.0_f64;
         let mut prev_frame = [0.0_f32; 2];
@@ -448,7 +488,6 @@ impl LiveAudioOutput {
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    // Only hold the tiny ring-buffer mutex for microseconds — NEVER blocks on engine!
                     let mut rb = match cb_ring.lock() {
                         Ok(g) => g,
                         Err(poisoned) => poisoned.into_inner(),

@@ -6,9 +6,11 @@
 # Cargo lockfile (uncomment if treating workspace purely as a library)
 # Cargo.lock
 
-# Local audio libraries / stems / set exports
+# Local audio libraries / stems / set exports / local notes
 /audio/
 /sets/
+/research/
+/docs/music-theory/
 /.venv/
 __pycache__/
 *.pyc

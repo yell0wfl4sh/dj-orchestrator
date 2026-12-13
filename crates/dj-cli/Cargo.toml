@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Live AI DJ orchestrator CLI: mood-based 5-track prefetch, beat-synced FL/KI-KI mixing, offline WAV rendering, and dry-run simulation"
+description = "Live AI DJ orchestrator CLI: international mood prefetch, deterministic club mixing, 60fps Web UI, offline WAV rendering, and dry-run simulation"
 
 [[bin]]
 name = "dj-orchestrator"

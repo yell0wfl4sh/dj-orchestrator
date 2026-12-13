@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::f32::consts::TAU;
 
 use crate::track::{TrackId, TrackMetadata};
 
@@ -11,6 +12,14 @@ pub enum EnergyCurve {
     Steady { target: f32 },
     /// Builds up to `peak` at the midpoint, then cools down to `end`.
     PeakAndRelease { start: f32, peak: f32, end: f32 },
+    /// Multi-scale club progression: macro warm-up -> peak -> release modulated by meso chapter waves.
+    ClubArc {
+        start: f32,
+        peak: f32,
+        end: f32,
+        wave_amp: f32,
+        cycles: f32,
+    },
 }
 
 impl EnergyCurve {
@@ -29,8 +38,39 @@ impl EnergyCurve {
                     (peak + (end - peak) * t).clamp(0.0, 1.0)
                 }
             }
+            Self::ClubArc {
+                start,
+                peak,
+                end,
+                wave_amp,
+                cycles,
+            } => {
+                let macro_env = if p <= 0.68 {
+                    let t = p / 0.68;
+                    start + (peak - start) * smooth_ease(t)
+                } else {
+                    let t = (p - 0.68) / 0.32;
+                    peak + (end - peak) * smooth_ease(t)
+                };
+                // Taper wave modulation near endpoints so opener and closer stay grounded.
+                let edge_taper = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+                let meso_wave = (TAU * cycles.max(0.5) * p).sin() * wave_amp.clamp(0.0, 0.25);
+                (macro_env + meso_wave * edge_taper).clamp(0.05, 0.98)
+            }
         }
     }
+
+    /// Returns `true` if the set arc is currently climbing or holding high intensity.
+    pub fn is_ascending(&self, progress: f32) -> bool {
+        let p0 = progress.clamp(0.0, 0.98);
+        let p1 = (p0 + 0.02).min(1.0);
+        self.target_at(p1) >= self.target_at(p0) - 0.002
+    }
+}
+
+fn smooth_ease(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 /// Candidate track ranked by a [`TrackSelector`].
@@ -45,7 +85,7 @@ pub struct ScoredCandidate {
 
 /// Strategy trait for selecting the next track to mix in.
 ///
-/// Implement this trait to plug in custom heuristics, ML embeddings, or LLM-assisted planners.
+/// Implement this trait to plug in custom heuristics, embeddings, or planner policies.
 pub trait TrackSelector {
     fn select_next(
         &self,
@@ -67,17 +107,17 @@ pub struct HarmonicEnergySelector {
 impl HarmonicEnergySelector {
     pub fn balanced() -> Self {
         Self {
-            harmonic_weight: 0.45,
-            bpm_weight: 0.35,
+            harmonic_weight: 0.40,
+            bpm_weight: 0.40,
             energy_weight: 0.20,
         }
     }
 
     pub fn tempo_focused() -> Self {
         Self {
-            harmonic_weight: 0.30,
+            harmonic_weight: 0.25,
             bpm_weight: 0.55,
-            energy_weight: 0.15,
+            energy_weight: 0.20,
         }
     }
 
@@ -95,7 +135,10 @@ impl HarmonicEnergySelector {
         candidate: &TrackMetadata,
         target_energy: f32,
     ) -> ScoredCandidate {
-        let harmonic_score = current.key.compatibility_with(candidate.key);
+        let ascending = target_energy >= current.energy - 0.03;
+        let harmonic_score = current
+            .key
+            .directional_compatibility(candidate.key, ascending, 0.75);
         let bpm_score = candidate.bpm_compatibility(current.bpm);
         let energy_delta = (candidate.energy - target_energy.clamp(0.0, 1.0)).abs();
         let energy_score = (1.0 - energy_delta).clamp(0.0, 1.0);
@@ -169,10 +212,28 @@ mod tests {
     }
 
     #[test]
+    fn club_arc_produces_macro_peak_and_meso_contrast() {
+        let curve = EnergyCurve::ClubArc {
+            start: 0.45,
+            peak: 0.90,
+            end: 0.58,
+            wave_amp: 0.08,
+            cycles: 2.0,
+        };
+        let e0 = curve.target_at(0.0);
+        let e_mid = curve.target_at(0.65);
+        let e_end = curve.target_at(1.0);
+        assert!(e_mid > e0 + 0.25);
+        assert!(e_mid > e_end + 0.15);
+        assert!(curve.is_ascending(0.10));
+        assert!(!curve.is_ascending(0.85));
+    }
+
+    #[test]
     fn prefers_harmonic_and_bpm_compatible_candidate() {
-        let current = sample_track("current", 126.0, 8, CamelotMode::A, 0.55);
-        let great_fit = sample_track("great", 127.0, 9, CamelotMode::A, 0.65);
-        let poor_fit = sample_track("poor", 142.0, 3, CamelotMode::B, 0.95);
+        let current = sample_track("current", 132.0, 8, CamelotMode::A, 0.55);
+        let great_fit = sample_track("great", 133.0, 9, CamelotMode::A, 0.65);
+        let poor_fit = sample_track("poor", 148.0, 3, CamelotMode::B, 0.95);
 
         let selector = HarmonicEnergySelector::balanced();
         let candidates = [&poor_fit, &great_fit];
@@ -188,9 +249,9 @@ mod tests {
 
     #[test]
     fn skips_already_played_tracks() {
-        let current = sample_track("current", 126.0, 8, CamelotMode::A, 0.55);
-        let already_played = sample_track("played", 126.0, 8, CamelotMode::A, 0.60);
-        let fresh = sample_track("fresh", 128.0, 9, CamelotMode::A, 0.65);
+        let current = sample_track("current", 132.0, 8, CamelotMode::A, 0.55);
+        let already_played = sample_track("played", 132.0, 8, CamelotMode::A, 0.60);
+        let fresh = sample_track("fresh", 134.0, 9, CamelotMode::A, 0.65);
 
         let selector = HarmonicEnergySelector::balanced();
         let candidates = [&already_played, &fresh];

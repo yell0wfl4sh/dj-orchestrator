@@ -1,5 +1,8 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,6 +16,124 @@ use dj_curator::{MoodProfile, PrefetchState, UpcomingTrack};
 use serde::{Deserialize, Serialize};
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
+const RADIO_HTML: &str = include_str!("../../../site/index.html");
+
+/// One block in the multi-loop 24/7 radio show schedule.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RadioScheduleBlock {
+    pub mood: String,
+    pub duration_mins: u64,
+    pub active: bool,
+}
+
+/// Live radio broadcast telemetry embedded inside `/api/state`, `/api/events`, and `/api/radio`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RadioSnapshot {
+    pub enabled: bool,
+    pub station_name: String,
+    pub stream_path: String,
+    pub bitrate_kbps: u16,
+    pub listeners: usize,
+    pub crate_size: usize,
+    pub loops_completed: u64,
+    pub block_index: usize,
+    pub block_remaining_secs: u64,
+    pub public_readonly: bool,
+    pub schedule: Vec<RadioScheduleBlock>,
+}
+
+/// Bounded multi-listener audio byte pub/sub hub for live HTTP `/stream` radio broadcasting.
+pub struct StreamHub {
+    subscribers: Mutex<Vec<SyncSender<Arc<[u8]>>>>,
+    prebuf: Mutex<VecDeque<Arc<[u8]>>>,
+    listeners: AtomicUsize,
+}
+
+impl StreamHub {
+    pub fn new() -> Self {
+        Self {
+            subscribers: Mutex::new(Vec::new()),
+            prebuf: Mutex::new(VecDeque::with_capacity(12)),
+            listeners: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn publish(&self, chunk: Arc<[u8]>) {
+        if chunk.is_empty() {
+            return;
+        }
+        if let Ok(mut buf) = self.prebuf.lock() {
+            if buf.len() >= 10 {
+                buf.pop_front();
+            }
+            buf.push_back(Arc::clone(&chunk));
+        }
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.retain(|tx| match tx.try_send(Arc::clone(&chunk)) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => true,
+                Err(TrySendError::Disconnected(_)) => false,
+            });
+        }
+    }
+
+    pub fn subscribe(self: &Arc<Self>) -> StreamSubscription {
+        let (tx, rx) = mpsc::sync_channel::<Arc<[u8]>>(96);
+        if let Ok(buf) = self.prebuf.lock() {
+            for chunk in buf.iter() {
+                let _ = tx.try_send(Arc::clone(chunk));
+            }
+        }
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.push(tx);
+        }
+        self.listeners.fetch_add(1, Ordering::Relaxed);
+        StreamSubscription {
+            rx,
+            hub: Arc::clone(self),
+        }
+    }
+
+    pub fn listener_count(&self) -> usize {
+        self.listeners.load(Ordering::Relaxed)
+    }
+}
+
+pub struct StreamSubscription {
+    pub rx: Receiver<Arc<[u8]>>,
+    hub: Arc<StreamHub>,
+}
+
+impl Drop for StreamSubscription {
+    fn drop(&mut self) {
+        self.hub.listeners.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Configuration for the embedded HTTP/SSE/Stream server.
+#[derive(Clone)]
+pub struct WebServerConfig {
+    pub bind_addr: String,
+    pub port: u16,
+    pub public_readonly: bool,
+    pub admin_token: Option<String>,
+    pub stream_hub: Option<Arc<StreamHub>>,
+    pub radio_homepage: bool,
+}
+
+impl WebServerConfig {
+    #[cfg(feature = "live-audio")]
+    pub fn local_booth(port: u16) -> Self {
+        Self {
+            bind_addr: "127.0.0.1".to_string(),
+            port,
+            public_readonly: false,
+            admin_token: None,
+            stream_hub: None,
+            radio_homepage: false,
+        }
+    }
+}
 
 /// Shared bridge between the live DJ booth loop, audio engine, and embedded HTTP/SSE UI server.
 pub struct BoothControl {
@@ -24,6 +145,7 @@ pub struct BoothControl {
     pub lookahead: usize,
     pub local_mode: bool,
     pub prefetch: PrefetchState,
+    pub radio: RadioSnapshot,
     pub pending_mood_change: Option<String>,
     /// Shared serialized UI JSON cache (refreshed at <= 20 Hz so multiple browser tabs never starve audio!).
     pub cached_json: String,
@@ -111,7 +233,7 @@ struct UiStatePayload {
     sub_carve_pct: f32,
     sidechain_pct: f32,
     pre_drop_cut_active: bool,
-    harmonic_pad_level: f32,
+    mud_dip_db: f32,
     tracks_played: usize,
     mood_slug: String,
     mood_description: String,
@@ -126,6 +248,7 @@ struct UiStatePayload {
     queue: Vec<UiQueueItem>,
     meters: UiMeters,
     presets: Vec<UiMoodPreset>,
+    radio: RadioSnapshot,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,18 +267,34 @@ struct StemMuteRequest {
     stem: usize,
 }
 
-/// Starts the loopback-only HTTP + 30fps SSE Web UI server on `127.0.0.1:<port>`.
+/// Starts the loopback-only HTTP + 20fps SSE Web UI server on `127.0.0.1:<port>`.
+#[cfg(feature = "live-audio")]
 pub fn start_web_ui(port: u16, booth: Arc<Mutex<BoothControl>>) -> Result<String, String> {
-    let addr = format!("127.0.0.1:{port}");
-    let listener =
-        TcpListener::bind(&addr).map_err(|e| format!("failed to bind web UI on {addr}: {e}"))?;
-    let url = format!("http://{addr}");
+    start_web_server(WebServerConfig::local_booth(port), booth)
+}
+
+/// Starts the HTTP + SSE + optional live `/stream` audio broadcast server.
+pub fn start_web_server(
+    config: WebServerConfig,
+    booth: Arc<Mutex<BoothControl>>,
+) -> Result<String, String> {
+    let addr = format!("{}:{}", config.bind_addr, config.port);
+    let listener = TcpListener::bind(&addr)
+        .map_err(|e| format!("failed to bind web server on {addr}: {e}"))?;
+    let display_host = if config.bind_addr == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        config.bind_addr.as_str()
+    };
+    let url = format!("http://{display_host}:{}", config.port);
+    let cfg = Arc::new(config);
 
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let booth_clone = Arc::clone(&booth);
+            let cfg_clone = Arc::clone(&cfg);
             thread::spawn(move || {
-                handle_client(stream, booth_clone);
+                handle_client(stream, booth_clone, cfg_clone);
             });
         }
     });
@@ -163,22 +302,129 @@ pub fn start_web_ui(port: u16, booth: Arc<Mutex<BoothControl>>) -> Result<String
     Ok(url)
 }
 
-fn handle_client(mut stream: TcpStream, booth: Arc<Mutex<BoothControl>>) {
+fn is_write_authorized(cfg: &WebServerConfig, auth_header: Option<&str>) -> bool {
+    if !cfg.public_readonly {
+        return true;
+    }
+    let Some(expected) = cfg.admin_token.as_deref() else {
+        return false;
+    };
+    let Some(raw) = auth_header else {
+        return false;
+    };
+    let provided = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .unwrap_or(raw)
+        .trim();
+    !expected.is_empty() && provided == expected
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    booth: Arc<Mutex<BoothControl>>,
+    cfg: Arc<WebServerConfig>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
 
-    let (method, path, body) = match parse_http_request(&stream) {
+    let (method, path, auth_header, body) = match parse_http_request(&stream) {
         Some(req) => req,
         None => return,
     };
 
+    if method == "OPTIONS" {
+        let header = concat!(
+            "HTTP/1.1 204 No Content\r\n",
+            "Access-Control-Allow-Origin: *\r\n",
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
+    if method == "POST" && !is_write_authorized(&cfg, auth_header.as_deref()) {
+        write_response(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            br#"{"error":"booth controls are read-only on this public radio node"}"#,
+        );
+        return;
+    }
+
     match (method.as_str(), path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
+            let html = if cfg.radio_homepage {
+                RADIO_HTML
+            } else {
+                INDEX_HTML
+            };
+            write_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+            );
+        }
+        ("GET", "/radio") | ("GET", "/radio/") => {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                RADIO_HTML.as_bytes(),
+            );
+        }
+        ("GET", "/booth") | ("GET", "/booth/") => {
             write_response(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
                 INDEX_HTML.as_bytes(),
             );
+        }
+        ("GET", "/stream") => {
+            if let Some(hub) = &cfg.stream_hub {
+                stream_audio(&mut stream, hub, &booth);
+            } else {
+                write_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":"audio stream is only active in `dj-orchestrator radio` mode"}"#,
+                );
+            }
+        }
+        ("HEAD", "/stream") => {
+            if cfg.stream_hub.is_some() {
+                let header = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: audio/mpeg\r\n",
+                    "Access-Control-Allow-Origin: *\r\n",
+                    "Cache-Control: no-store\r\n",
+                    "Connection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.flush();
+            } else {
+                write_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    b"",
+                );
+            }
+        }
+        ("GET", "/api/radio") => {
+            let radio_snap = booth
+                .lock()
+                .map(|ctx| ctx.radio.clone())
+                .unwrap_or_default();
+            let json = serde_json::to_string(&radio_snap).unwrap_or_else(|_| "{}".to_string());
+            write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
         }
         ("GET", "/api/state") => {
             let json = serialize_state(&booth);
@@ -198,7 +444,7 @@ fn handle_client(mut stream: TcpStream, booth: Arc<Mutex<BoothControl>>) {
         ("POST", "/api/surprise") => {
             if let Ok(ctx) = booth.lock() {
                 if let Ok(mut eng) = ctx.engine.lock() {
-                    eng.trigger_surprise_mix_now();
+                    eng.trigger_contrast_cut_now();
                 }
             }
             write_response(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#);
@@ -290,7 +536,7 @@ fn handle_client(mut stream: TcpStream, booth: Arc<Mutex<BoothControl>>) {
     }
 }
 
-fn parse_http_request(stream: &TcpStream) -> Option<(String, String, String)> {
+fn parse_http_request(stream: &TcpStream) -> Option<(String, String, Option<String>, String)> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).ok()? == 0 {
@@ -303,6 +549,7 @@ fn parse_http_request(stream: &TcpStream) -> Option<(String, String, String)> {
     let path = raw_path.split('?').next().unwrap_or(&raw_path).to_string();
 
     let mut content_length = 0usize;
+    let mut auth_header: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 {
@@ -315,6 +562,8 @@ fn parse_http_request(stream: &TcpStream) -> Option<(String, String, String)> {
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0).min(8192);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_string());
             }
         }
     }
@@ -327,12 +576,12 @@ fn parse_http_request(stream: &TcpStream) -> Option<(String, String, String)> {
         }
     }
 
-    Some((method, path, body))
+    Some((method, path, auth_header, body))
 }
 
 fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -340,11 +589,45 @@ fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body
     let _ = stream.flush();
 }
 
+fn stream_audio(stream: &mut TcpStream, hub: &Arc<StreamHub>, booth: &Arc<Mutex<BoothControl>>) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let (station_name, bitrate_kbps) = booth
+        .lock()
+        .map(|ctx| {
+            (
+                ctx.radio.station_name.clone(),
+                ctx.radio.bitrate_kbps.max(128),
+            )
+        })
+        .unwrap_or_else(|_| ("DJ-ORCHESTRATOR RADIO".to_string(), 192));
+    let safe_name = station_name.replace(['\r', '\n'], " ");
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: audio/mpeg\r\n\
+         icy-name: {safe_name}\r\n\
+         icy-br: {bitrate_kbps}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n"
+    );
+    if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let sub = hub.subscribe();
+    while let Ok(chunk) = sub.rx.recv() {
+        if stream.write_all(&chunk).is_err() || stream.flush().is_err() {
+            break;
+        }
+    }
+}
+
 fn stream_sse(stream: &mut TcpStream, booth: &Arc<Mutex<BoothControl>>) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let header = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: text/event-stream\r\n",
+        "Access-Control-Allow-Origin: *\r\n",
         "Cache-Control: no-cache\r\n",
         "Connection: keep-alive\r\n\r\n"
     );
@@ -390,6 +673,7 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
         lookahead,
         local_mode,
         prefetch,
+        radio,
     ) = match booth.lock() {
         Ok(ctx) => (
             Arc::clone(&ctx.engine),
@@ -400,6 +684,7 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
             ctx.lookahead,
             ctx.local_mode,
             ctx.prefetch.clone(),
+            ctx.radio.clone(),
         ),
         Err(poisoned) => {
             let ctx = poisoned.into_inner();
@@ -412,6 +697,7 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
                 ctx.lookahead,
                 ctx.local_mode,
                 ctx.prefetch.clone(),
+                ctx.radio.clone(),
             )
         }
     };
@@ -429,8 +715,8 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
     let phase_code = match snap.phase {
         TransitionPhase::Cruising => "CRUISING",
         TransitionPhase::TeaseInBackground => "TEASE",
-        TransitionPhase::FlKickLoopBreak => "FL_LOOP",
-        TransitionPhase::WordplayVocalEcho => "WORDPLAY",
+        TransitionPhase::PhraseOverlap => "PHRASE_BLEND",
+        TransitionPhase::ContrastCutPrep => "QUICK_CUT",
         TransitionPhase::BuildAndBassSwap => "BASS_SWAP",
         TransitionPhase::GhostRideOut => "ECHO_RIDE",
     };
@@ -463,7 +749,7 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
         sub_carve_pct: snap.sub_carve_pct,
         sidechain_pct: snap.sidechain_pct,
         pre_drop_cut_active: snap.pre_drop_cut_active,
-        harmonic_pad_level: snap.harmonic_pad_level,
+        mud_dip_db: snap.mud_dip_db,
         tracks_played: snap.tracks_played,
         mood_slug,
         mood_description,
@@ -485,6 +771,7 @@ fn build_payload(booth: &Arc<Mutex<BoothControl>>) -> UiStatePayload {
             waveform: snap.meters.waveform,
         },
         presets,
+        radio,
     }
 }
 
@@ -521,7 +808,7 @@ fn map_deck(d: &DeckSnapshot) -> UiDeck {
 
 fn map_engine_queue(q: &QueuedTrackInfo) -> UiQueueItem {
     let status = match q.transition_kind {
-        dj_audio::mixer::TransitionKind::WordplaySurprise => "SURPRISE NEXT",
+        dj_audio::mixer::TransitionKind::ContrastCut => "QUICK CUT NEXT",
         dj_audio::mixer::TransitionKind::SeamlessThread => "CUED NEXT",
     };
     UiQueueItem {
@@ -544,5 +831,48 @@ fn map_prefetch_queue(u: &UpcomingTrack) -> UiQueueItem {
         energy: u.energy,
         status: "READY",
         note: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_hub_broadcasts_chunks_and_tracks_live_listeners() {
+        let hub = Arc::new(StreamHub::new());
+        assert_eq!(hub.listener_count(), 0);
+        hub.publish(Arc::from(&b"prebuf-frame"[..]));
+
+        let sub1 = hub.subscribe();
+        assert_eq!(hub.listener_count(), 1);
+        assert_eq!(&*sub1.rx.recv().unwrap(), b"prebuf-frame");
+
+        hub.publish(Arc::from(&b"live-mp3-frame"[..]));
+        assert_eq!(&*sub1.rx.recv().unwrap(), b"live-mp3-frame");
+
+        drop(sub1);
+        assert_eq!(hub.listener_count(), 0);
+    }
+
+    #[test]
+    fn readonly_mode_requires_matching_bearer_token() {
+        let mut cfg = WebServerConfig {
+            bind_addr: "0.0.0.0".to_string(),
+            port: 7777,
+            public_readonly: true,
+            admin_token: Some("club-token-99".to_string()),
+            stream_hub: None,
+            radio_homepage: true,
+        };
+        assert!(!is_write_authorized(&cfg, None));
+        assert!(!is_write_authorized(&cfg, Some("Bearer wrong")));
+        assert!(is_write_authorized(&cfg, Some("Bearer club-token-99")));
+
+        cfg.admin_token = None;
+        assert!(!is_write_authorized(&cfg, Some("Bearer club-token-99")));
+
+        cfg.public_readonly = false;
+        assert!(is_write_authorized(&cfg, None));
     }
 }

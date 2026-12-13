@@ -1,20 +1,34 @@
+mod radio;
 mod web;
 
+#[cfg(feature = "live-audio")]
 use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "live-audio")]
 use std::process::Command;
+#[cfg(not(feature = "live-audio"))]
+use std::sync::Arc;
+#[cfg(feature = "live-audio")]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "live-audio")]
 use std::thread;
+#[cfg(not(feature = "live-audio"))]
+use std::time::SystemTime;
+#[cfg(feature = "live-audio")]
 use std::time::{Duration, SystemTime};
 
 use dj_adapters::StdoutAdapter;
 use dj_audio::analysis::analyze_buffer;
 use dj_audio::deck_player::LoadedTrack;
+#[cfg(feature = "live-audio")]
 use dj_audio::dsp::BandGains;
-use dj_audio::io::{render_engine_to_buffer, synth_kiki_desi_track, write_wav};
+use dj_audio::io::{render_engine_to_buffer, synth_club_demo_track, write_wav};
+#[cfg(feature = "live-audio")]
 use dj_audio::mixer::{AutoDjEngine, DeckSnapshot, MixStyleConfig, MixerSnapshot, TransitionPhase};
+#[cfg(not(feature = "live-audio"))]
+use dj_audio::mixer::{AutoDjEngine, MixStyleConfig, TransitionPhase};
 use dj_audio::stems::load_track_with_stems;
 use dj_audio::{AudioBuffer, ENGINE_SAMPLE_RATE};
 use dj_core::deck::DeckId;
@@ -23,10 +37,14 @@ use dj_core::planner::{EnergyCurve, HarmonicEnergySelector};
 use dj_core::rules::DjRules;
 use dj_core::track::{CamelotKey, CamelotMode, CueKind, CuePoint, TrackId, TrackMetadata};
 use dj_core::transition::TransitionStyle;
+#[cfg(not(feature = "live-audio"))]
+use dj_curator::{clean_display_title, load_local_crate_with_curve, MoodProfile};
+#[cfg(feature = "live-audio")]
 use dj_curator::{
-    clean_display_title, load_local_crate_with_rules, MoodProfile, RollingDownloaderHandle,
+    clean_display_title, load_local_crate_with_curve, MoodProfile, RollingDownloaderHandle,
 };
 
+#[cfg(feature = "live-audio")]
 use crate::web::{start_web_ui, BoothControl};
 
 fn main() {
@@ -35,6 +53,7 @@ fn main() {
     match args.first().map(String::as_str) {
         None | Some("--help" | "-h" | "help") => print_help(),
         Some("live") => run_live(&args[1..]),
+        Some("radio") => radio::run_radio(&args[1..]),
         Some("render") => run_render(&args[1..]),
         Some("synth-mix") => run_synth_mix(&args[1..]),
         Some("analyze") => run_analyze(&args[1..]),
@@ -49,24 +68,56 @@ fn main() {
 }
 
 fn print_help() {
-    println!("dj-orchestrator — KI/KI-inspired AI DJ & FL-style beat-mixing engine (Rust)");
+    println!("dj-orchestrator — Real-time underground club AI DJ & 4-stem mixing engine (Rust)");
     println!();
     println!("USAGE:");
     println!("  dj-orchestrator <COMMAND> [OPTIONS]");
     println!();
     println!("COMMANDS:");
-    println!("  live       Stream continuous beat-locked DJ mix + hypnotic 60fps Web UI");
-    println!("               --mood <name|text>   Mood preset or free-form mood (default: techno-bollywood)");
+    println!("  live       Stream continuous beat-locked club mix + 60fps Web UI");
+    println!("               --mood <name|text>   Mood preset or free-form mood (default: amsterdam-acid)");
     println!("               --rules <rules.md>   Hot-reloaded DJ rules file (default: rules.md)");
-    println!("               --lookahead <N>      Songs to keep downloaded ahead (default: 5)");
+    println!("               --lookahead <N>      Tracks to keep prefetched ahead (default: 5)");
     println!("               --port <PORT>        Local Web UI port (default: 7777)");
     println!("               --open               Automatically open the Web UI in your browser");
-    println!("               --paused             Start paused (prefetches next 5 songs silently until you press Play)");
+    println!("               --paused             Start paused (prefetches next 5 tracks silently until Play)");
     println!("               --no-ui              Disable the embedded Web UI server");
-    println!("               --local-dir <path>   Mix a local folder of Hindi/Indian/techno audio files instead");
+    println!("               --local-dir <path>   Mix a local crate folder of electronic/club audio files");
     println!("               --record <file.wav>  Optionally record the live set to a WAV file");
     println!(
         "               --max-track-secs <S> Optional explicit override for seconds per track"
+    );
+    println!("  radio      Headless 24/7 zero-token club radio (multi-loop schedule + /stream)");
+    println!(
+        "               --local-dir <path>   Crate folder (flat or mood subfolders; omit for --synth-demo)"
+    );
+    println!(
+        "               --schedule <spec>    Show blocks e.g. \"deep-melodic:45,amsterdam-acid:60\""
+    );
+    println!("               --mood <name>        Single-mood endless loop override");
+    println!("               --block-mins <M>     Default minutes per show block (default: 45)");
+    println!(
+        "               --cooldown <N>       Anti-repeat track cooldown window (default: auto)"
+    );
+    println!("               --bind <ADDR>        HTTP bind address (default: 127.0.0.1; 0.0.0.0 for LAN)");
+    println!("               --port <PORT>        HTTP radio & /stream port (default: 7777)");
+    println!("               --bitrate <KBPS>     Live MP3 stream bitrate (default: 192)");
+    println!("               --station <NAME>     Station name shown in web player & ICY headers");
+    println!(
+        "               --public-readonly    Lock POST booth controls for public radio listeners"
+    );
+    println!(
+        "               --admin-token <TOK>  Bearer token unlocking POST controls in readonly mode"
+    );
+    println!(
+        "               --stereo-only        Skip 4-stem WAV loading for ultra-low-RAM servers"
+    );
+    println!(
+        "               --rtmp-url <URL>     Optional 24/7 YouTube Live / Twitch RTMP push URL"
+    );
+    println!("               --visual <file>      Optional looping image/video for RTMP broadcast");
+    println!(
+        "               --synth-demo         Stream infinite synthesized PolyBLEP club tracks"
     );
     println!(
         "  render     Offline high-speed render of a local crate folder to a continuous mixed WAV"
@@ -78,22 +129,20 @@ fn print_help() {
     println!(
         "               --out <file.wav>     Output WAV path (default: ./sets/rendered_mix.wav)"
     );
-    println!("               --mood <name>        Mix style preset (default: techno-bollywood)");
+    println!("               --mood <name>        Mix style preset (default: amsterdam-acid)");
     println!("               --duration <secs>    Total mix duration in seconds (default: 180)");
-    println!("  synth-mix  Generate 4 Indian-raga + dhol + 909 techno tracks and render a real mixed WAV demo");
-    println!(
-        "               --out <file.wav>     Output WAV path (default: ./sets/kiki_desi_demo.wav)"
-    );
+    println!("  synth-mix  Synthesize 4 band-limited club tracks and render a mixed WAV demo");
+    println!("               --out <file.wav>     Output WAV path (default: ./sets/club_demo.wav)");
     println!("               --duration <secs>    Duration in seconds (default: 68)");
-    println!("  analyze    Inspect BPM, vocal density, PickIn/Drop/MixOut cues & Camelot key of any audio file");
+    println!("  analyze    Inspect BPM, low-end telemetry, cues & Camelot key of any audio file");
     println!("               <file>               Path to .mp3/.wav/.flac/.ogg/.m4a");
-    println!("  moods      List built-in Indian/Hindi + techno mood presets");
+    println!("  moods      List built-in international electronic & club mood presets");
     println!("  demo       Run dry-run core orchestrator command simulation (no audio)");
 }
 
 fn print_moods() {
     println!(
-        "Built-in moods (or pass ANY free-form phrase like --mood \"monsoon midnight mumbai\"):"
+        "Built-in club moods (or pass ANY free-form phrase like --mood \"detroit 3am modular\"):"
     );
     println!();
     for (name, desc) in MoodProfile::list_presets() {
@@ -101,14 +150,15 @@ fn print_moods() {
     }
 }
 
-fn find_flag(args: &[String], flag: &str) -> Option<String> {
+pub(crate) fn find_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
-fn has_flag(args: &[String], flag: &str) -> bool {
+pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+#[cfg(feature = "live-audio")]
 fn open_browser(url: &str) {
     #[cfg(target_os = "windows")]
     let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
@@ -118,39 +168,43 @@ fn open_browser(url: &str) {
     let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
-fn format_rules_summary(path: &Path, r: &DjRules) -> String {
+pub(crate) fn format_rules_summary(path: &Path, r: &DjRules) -> String {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("rules.md");
     format!(
-        "{name} · {} · pitch<={:.1}% · voc-SC {:.0}% · voc-flt-bypass {} · live-kick {:.0}% · chorus-hold {}",
-        r.source_mode.as_str(),
-        r.max_vocal_pitch_shift_pct,
-        r.vocal_sidechain_amount * 100.0,
-        if r.vocal_filter_bypass { "ON" } else { "OFF" },
-        if r.smart_kick_engine {
-            r.live_kick_drive * 100.0
-        } else {
-            0.0
-        },
-        if r.let_chorus_complete { "ON" } else { "OFF" },
+        "{name} · {} · {}b overlap · sub-mono {:.0}Hz · mud {:.1}dB · aux-909 {}",
+        r.style_persona,
+        r.transition_bars,
+        r.sub_mono_cutoff_hz,
+        r.transition_mud_dip_db,
+        if r.smart_kick_engine { "ON" } else { "OFF" },
     )
 }
 
-fn file_mtime(path: &Path) -> Option<SystemTime> {
+pub(crate) fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
-fn load_rules_or_default(path: &Path) -> (DjRules, Option<SystemTime>) {
+pub(crate) fn load_rules_or_default(path: &Path) -> (DjRules, Option<SystemTime>) {
     match DjRules::load_from_file(path) {
         Ok(rules) => (rules, file_mtime(path)),
         Err(_) => (DjRules::default(), None),
     }
 }
 
+#[cfg(not(feature = "live-audio"))]
+fn run_live(_args: &[String]) {
+    eprintln!(
+        "Built headless without `live-audio` (speaker output). Use `dj-orchestrator radio` or `render`, or rebuild with default features."
+    );
+    std::process::exit(1);
+}
+
+#[cfg(feature = "live-audio")]
 fn run_live(args: &[String]) {
-    let mood_input = find_flag(args, "--mood").unwrap_or_else(|| "techno-bollywood".to_string());
+    let mood_input = find_flag(args, "--mood").unwrap_or_else(|| "amsterdam-acid".to_string());
     let rules_path = find_flag(args, "--rules")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("rules.md"));
@@ -199,6 +253,7 @@ fn run_live(args: &[String]) {
         lookahead,
         local_mode: is_local_mode,
         prefetch: Default::default(),
+        radio: Default::default(),
         pending_mood_change: None,
         cached_json: String::new(),
         cached_at: None,
@@ -207,7 +262,7 @@ fn run_live(args: &[String]) {
     if !no_ui {
         match start_web_ui(port, Arc::clone(&booth)) {
             Ok(url) => {
-                println!("Hypnotic DJ Booth UI: {url}");
+                println!("Live Club Booth UI: {url}");
                 if should_open {
                     open_browser(&url);
                 }
@@ -224,18 +279,18 @@ fn run_live(args: &[String]) {
 
     if let Some(dir) = local_dir {
         println!("Loading local crate from {} ...", dir.display());
-        match load_local_crate_with_rules(&dir, 0.72, &rules) {
+        match load_local_crate_with_curve(&dir, &mood.energy_curve, &rules) {
             Ok(tracks) => {
-                println!("Loaded & tempo-clustered {} local tracks.", tracks.len());
+                println!("Loaded & club-arc ordered {} local tracks.", tracks.len());
                 if let Ok(mut guard) = engine.lock() {
                     for mut track in tracks {
                         track.metadata.title = clean_display_title(&track.metadata.title);
                         println!(
-                            "  + {} ({:.1} BPM, {}, vocal {:.0}%, pick {:.0}s / drop {:.0}s)",
+                            "  + {} ({:.1} BPM, {}, sub/mid {:+.1}dB, pick {:.0}s / drop {:.0}s)",
                             track.metadata.title,
                             track.analysis.bpm,
                             track.analysis.key,
-                            track.analysis.vocal_density * 100.0,
+                            track.analysis.sub_to_mid_db,
                             track.analysis.pick_in_secs,
                             track.analysis.drop_secs
                         );
@@ -250,7 +305,7 @@ fn run_live(args: &[String]) {
         }
     } else {
         println!(
-            "Starting rolling mood downloader: keeping next {lookahead} tracks buffered in {} ...",
+            "Starting rolling mood curator: keeping next {lookahead} tracks buffered in {} ...",
             queue_dir.join(&mood.cache_folder).display()
         );
         let handle = RollingDownloaderHandle::start(
@@ -275,11 +330,11 @@ fn run_live(args: &[String]) {
                 0,
             ) {
                 println!(
-                    "  [READY] {} ({:.1} BPM, {}, vocal {:.0}%, drop @{:.0}s)",
+                    "  [READY] {} ({:.1} BPM, {}, sub/mid {:+.1}dB, drop @{:.0}s)",
                     sel.track.metadata.title,
                     sel.track.analysis.bpm,
                     sel.track.analysis.key,
-                    sel.track.analysis.vocal_density * 100.0,
+                    sel.track.analysis.sub_to_mid_db,
                     sel.track.analysis.drop_secs
                 );
                 played_ids.insert(sel.track.metadata.id.clone());
@@ -289,7 +344,7 @@ fn run_live(args: &[String]) {
                 break;
             }
             if let Some(err) = st.last_error {
-                eprintln!("  [downloader notice] {err}");
+                eprintln!("  [curator notice] {err}");
             }
             thread::sleep(Duration::from_millis(500));
         }
@@ -300,7 +355,6 @@ fn run_live(args: &[String]) {
         .as_ref()
         .map(|_| Arc::new(Mutex::new(Vec::<[f32; 2]>::new())));
 
-    #[cfg(feature = "live-audio")]
     let _audio_stream =
         match dj_audio::io::LiveAudioOutput::start(Arc::clone(&engine), recorder.clone()) {
             Ok(stream) => {
@@ -315,14 +369,6 @@ fn run_live(args: &[String]) {
             }
         };
 
-    #[cfg(not(feature = "live-audio"))]
-    {
-        eprintln!(
-            "Built without `live-audio` feature. Recompile with default features or use `render`."
-        );
-        std::process::exit(1);
-    }
-
     let mut tick = 0u64;
     let mut tracks_since_surprise = 0usize;
     let mut mix_step = 0usize;
@@ -331,7 +377,6 @@ fn run_live(args: &[String]) {
         thread::sleep(Duration::from_millis(500));
         tick += 1;
 
-        // Hot-reload rules.md every 2 seconds whenever edited!
         if tick.is_multiple_of(4) {
             let current_mtime = file_mtime(&rules_path);
             if current_mtime.is_some() && current_mtime != last_rules_mtime {
@@ -364,7 +409,6 @@ fn run_live(args: &[String]) {
             }
         }
 
-        // Handle live mood changes requested from the Web UI!
         let requested_mood = booth
             .lock()
             .ok()
@@ -415,7 +459,6 @@ fn run_live(args: &[String]) {
             *depth = snap.queued_count;
         }
 
-        // Feed the mixer from the 5-song rolling downloader honoring rules.md continuity & wordplay!
         if let Some(dl) = &downloader {
             if let Ok(mut ctx) = booth.lock() {
                 ctx.prefetch = dl.snapshot();
@@ -441,12 +484,12 @@ fn run_live(args: &[String]) {
                     }
                     played_ids.insert(sel.track.metadata.id.clone());
                     println!(
-                        "\n>> [QUEUED {}] {} ({:.1} BPM, {}, vocal {:.0}%) — {}",
+                        "\n>> [QUEUED {}] {} ({:.1} BPM, {}, sub/mid {:+.1}dB) — {}",
                         sel.kind,
                         sel.track.metadata.title,
                         sel.track.analysis.bpm,
                         sel.track.analysis.key,
-                        sel.track.analysis.vocal_density * 100.0,
+                        sel.track.analysis.sub_to_mid_db,
                         sel.reason
                     );
                     if let Ok(mut guard) = engine.lock() {
@@ -483,25 +526,20 @@ fn run_live(args: &[String]) {
     }
 }
 
+#[cfg(feature = "live-audio")]
 fn print_hud(snap: &MixerSnapshot, downloader: Option<&RollingDownloaderHandle>) {
     println!(
-        "\n[BAR {:03}.{} | {:.1} BPM | {} {} {:>3.0}% | CRUISE {:.0}/{:.0}s | 909-KICK {:.0}% | CARVE -{:.0}% | SC {:.0}%{}]",
+        "\n[BAR {:03}.{} | {:.1} BPM | {} {} {:>3.0}% | CRUISE {:.0}/{:.0}s | MUD {:+.1}dB | AUX-909 {:.0}%]",
         snap.bar,
         snap.beat_in_bar,
         snap.master_bpm,
-        snap.transition_kind,
+        snap.transition_strategy,
         snap.phase,
         snap.transition_progress * 100.0,
         snap.cruise_elapsed_secs,
         snap.cruise_budget_secs,
+        snap.mud_dip_db,
         snap.techno_bed_level * 100.0,
-        snap.sub_carve_pct * 100.0,
-        snap.sidechain_pct * 100.0,
-        if snap.pre_drop_cut_active {
-            " | PRE-DROP CUT!"
-        } else {
-            ""
-        }
     );
     println!("  BRAIN: {}", snap.transition_reason);
     print_deck_line(&snap.deck_a, snap.active_deck == DeckId::A);
@@ -522,6 +560,7 @@ fn print_hud(snap: &MixerSnapshot, downloader: Option<&RollingDownloaderHandle>)
     }
 }
 
+#[cfg(feature = "live-audio")]
 fn print_deck_line(deck: &DeckSnapshot, is_master: bool) {
     let marker = if is_master { "*" } else { " " };
     let title = deck.title.as_deref().unwrap_or("<empty>");
@@ -533,8 +572,8 @@ fn print_deck_line(deck: &DeckSnapshot, is_master: bool) {
         .key
         .map(|k| k.to_string())
         .unwrap_or_else(|| "--".to_string());
-    let loop_tag = if deck.looping { " [FL-LOOP]" } else { "" };
-    let lyr_tag = if deck.lyrics_heavy { " [LYRICS]" } else { "" };
+    let loop_tag = if deck.looping { " [LOOP]" } else { "" };
+    let lyr_tag = if deck.lyrics_heavy { " [VOCAL]" } else { "" };
     println!(
         "  {marker} {} | {:<30} | {} BPM {:>3} | {:5.1}/{:5.1}s | EQ {} | FLT {:+.2}{loop_tag}{lyr_tag}",
         deck.id,
@@ -548,6 +587,7 @@ fn print_deck_line(deck: &DeckSnapshot, is_master: bool) {
     );
 }
 
+#[cfg(feature = "live-audio")]
 fn format_bands(b: BandGains) -> String {
     format!(
         "S:{:.1} L:{:.1} M:{:.1} H:{:.1}",
@@ -576,7 +616,7 @@ fn run_render(args: &[String]) {
     let out_path = find_flag(args, "--out")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("sets").join("rendered_mix.wav"));
-    let mood_input = find_flag(args, "--mood").unwrap_or_else(|| "techno-bollywood".to_string());
+    let mood_input = find_flag(args, "--mood").unwrap_or_else(|| "amsterdam-acid".to_string());
     let duration_secs: f64 = find_flag(args, "--duration")
         .and_then(|v| v.parse().ok())
         .unwrap_or(180.0);
@@ -585,7 +625,7 @@ fn run_render(args: &[String]) {
     let max_tracks: Option<usize> = find_flag(args, "--max-tracks").and_then(|v| v.parse().ok());
 
     let mood = MoodProfile::from_input_with_source(&mood_input, rules.source_mode);
-    let mut tracks = match load_local_crate_with_rules(&local_dir, 0.72, &rules) {
+    let mut tracks = match load_local_crate_with_curve(&local_dir, &mood.energy_curve, &rules) {
         Ok(t) => t,
         Err(err) => {
             eprintln!("Failed to load crate: {err}");
@@ -597,7 +637,7 @@ fn run_render(args: &[String]) {
     }
 
     println!(
-        "Rendering {:.0}s '{}' mix from {} tracks using {}...",
+        "Rendering {:.0}s '{}' club mix from {} tracks using {}...",
         duration_secs,
         mood.slug,
         tracks.len(),
@@ -607,20 +647,20 @@ fn run_render(args: &[String]) {
     engine.set_max_track_play_secs(max_track_secs);
     for t in tracks {
         println!(
-            "  + {} ({:.2} BPM, {}, stems={}, gain {:.2}x, vocal {:.0}%, pick {:.0}s / drop {:.0}s)",
+            "  + {} ({:.2} BPM, {}, stems={}, gain {:.2}x, sub/mid {:+.1}dB, mono {:.2}, pick {:.0}s / drop {:.0}s)",
             clean_display_title(&t.metadata.title),
             t.analysis.bpm,
             t.analysis.key,
             if t.has_stems() { "4-STEM" } else { "stereo" },
             t.analysis.auto_gain,
-            t.analysis.vocal_density * 100.0,
+            t.analysis.sub_to_mid_db,
+            t.analysis.low_mono_corr,
             t.analysis.pick_in_secs,
             t.analysis.drop_secs
         );
         engine.enqueue_track(t);
     }
 
-    // Render offline while printing timestamped mix telemetry (tracks, BPMs, rates, strategies!)
     let total_frames = (duration_secs * f64::from(ENGINE_SAMPLE_RATE)).round() as usize;
     let mut frames = vec![[0.0_f32; 2]; total_frames];
     let chunk_size = 2048usize;
@@ -660,7 +700,6 @@ fn run_render(args: &[String]) {
         }
     }
     let mut rendered = AudioBuffer::new(ENGINE_SAMPLE_RATE, frames);
-    // Apply a smooth 2.2s musical cosine fade-out at the end of the rendered clip (no hard mid-word cut!)
     let fade_frames = ((rendered.sample_rate as f64) * 2.2) as usize;
     let total_frames = rendered.frames.len();
     if total_frames > fade_frames && fade_frames > 0 {
@@ -692,32 +731,28 @@ fn run_render(args: &[String]) {
 fn run_synth_mix(args: &[String]) {
     let out_path = find_flag(args, "--out")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("sets").join("kiki_desi_demo.wav"));
+        .unwrap_or_else(|| PathBuf::from("sets").join("club_demo.wav"));
     let duration_secs: f64 = find_flag(args, "--duration")
         .and_then(|v| v.parse().ok())
         .unwrap_or(68.0);
 
-    println!("=== Synthesizing 4-track KI/KI x Desi Techno Mix ===");
+    println!("=== Synthesizing 4-track Underground Club Acid-Techno Mix ===");
     let specs = [
-        ("01 Mumbai Acid Warmup", 128.0_f32, 220.0_f32, 1u32),
-        ("02 Bhairav Dhol Groove", 132.0, 246.94, 2),
-        ("03 Trance Mandir Lift", 136.0, 261.63, 3),
-        ("04 Warehouse Raga Peak", 140.0, 293.66, 4),
+        ("01 Amsterdam Acid Warmup", 136.0_f32, 220.0_f32, 1u32),
+        ("02 Canal Sub Pulse", 138.0, 246.94, 2),
+        ("03 Warehouse Tunnel", 140.0, 261.63, 3),
+        ("04 Peak 303 Drive", 142.0, 293.66, 4),
     ];
 
-    let mut engine = AutoDjEngine::new(MixStyleConfig::kiki_desi_techno());
+    let mut engine = AutoDjEngine::new(MixStyleConfig::amsterdam_acid());
     engine.set_max_track_play_secs(Some(8.0));
 
     for (title, bpm, root_hz, seed) in specs {
-        let buf = synth_kiki_desi_track(bpm, root_hz, 36.0, seed);
+        let buf = synth_club_demo_track(bpm, root_hz, 48.0, seed);
         let analysis = analyze_buffer(&buf);
         println!(
-            "  + {:<24} | detected {:5.1} BPM | key {:>3} | vocal {:.0}% | gain {:.2}x",
-            title,
-            analysis.bpm,
-            analysis.key,
-            analysis.vocal_density * 100.0,
-            analysis.auto_gain
+            "  + {:<24} | detected {:5.1} BPM | key {:>3} | sub/mid {:+.1}dB | gain {:.2}x",
+            title, analysis.bpm, analysis.key, analysis.sub_to_mid_db, analysis.auto_gain
         );
         let metadata = analysis.into_metadata(
             format!("synth-{seed}"),
@@ -766,31 +801,34 @@ fn run_analyze(args: &[String]) {
             println!(
                 "Stems:         {}",
                 if loaded.has_stems() {
-                    "4 STUDIO STEMS (drums/bass/vocals/other via GPU Demucs)"
+                    "4 STUDIO STEMS (drums/bass/vocals/other via Demucs)"
                 } else {
                     "stereo fallback"
                 }
             );
             println!("Duration:      {:.1}s", loaded.buffer.duration_secs());
-            println!("BPM:           {:.1}", loaded.analysis.bpm);
+            println!("BPM:           {:.2}", loaded.analysis.bpm);
             println!("First Beat:    {:.3}s", loaded.analysis.first_beat_secs);
             println!("Camelot Key:   {}", loaded.analysis.key);
             println!(
-                "Vocal Density: {:.0}% ({})",
+                "Low-End:       sub/mid {:+.1} dB | <120Hz mono {:.3} | 4x4 {:.2} | rumble {:.2}",
+                loaded.analysis.sub_to_mid_db,
+                loaded.analysis.low_mono_corr,
+                loaded.analysis.four_on_floor_score,
+                loaded.analysis.sub_rumble_ratio
+            );
+            println!(
+                "Vocal Density: {:.0}% | Harmonic Rigidity: {:.2}",
                 loaded.analysis.vocal_density * 100.0,
-                if loaded.analysis.vocal_density >= 0.44 {
-                    "lyrics-heavy -> early club switch"
-                } else {
-                    "groove/instrumental"
-                }
+                loaded.analysis.harmonic_rigidity
             );
             println!("Energy:        {:.2}", loaded.analysis.energy);
             println!(
-                "Loudness:      {:.1} dBFS RMS (auto-gain {:.2}x)",
+                "Loudness:      {:.1} dBFS K-weighted (auto-gain {:.2}x)",
                 loaded.analysis.rms_db, loaded.analysis.auto_gain
             );
             println!(
-                "Structure:     PickIn @{:.1}s -> Drop @{:.1}s -> CleanTuneLoop @{:.1}s -> MixOut @{:.1}s",
+                "Structure:     PickIn @{:.1}s -> Drop @{:.1}s -> CleanLoop @{:.1}s -> MixOut @{:.1}s",
                 loaded.analysis.pick_in_secs,
                 loaded.analysis.drop_secs,
                 loaded.analysis.clean_loop_secs,
@@ -807,15 +845,18 @@ fn run_analyze(args: &[String]) {
 fn run_demo() {
     println!("=== dj-orchestrator dry-run demo set ===");
     println!("Backend: StdoutAdapter (dry-run)");
-    println!("Selector: HarmonicEnergySelector (Camelot + BPM + EnergyCurve)\n");
+    println!("Selector: HarmonicEnergySelector (Directional Camelot + BPM + ClubArc)\n");
 
     let config = OrchestratorConfig {
         default_transition_style: TransitionStyle::EqSwap,
         default_transition_bars: 16,
         planned_set_tracks: 4,
-        energy_curve: EnergyCurve::WarmUp {
+        energy_curve: EnergyCurve::ClubArc {
             start: 0.45,
             peak: 0.90,
+            end: 0.58,
+            wave_amp: 0.08,
+            cycles: 2.0,
         },
     };
 
@@ -879,9 +920,9 @@ fn build_sample_crate() -> Vec<TrackMetadata> {
             id: TrackId::new("trk-01"),
             title: "Midnight Warmup".to_string(),
             artist: "Crate Alpha".to_string(),
-            bpm: 122.0,
+            bpm: 132.0,
             key: CamelotKey::new(8, CamelotMode::A).expect("valid Camelot key"),
-            energy: 0.45,
+            energy: 0.48,
             duration_secs: 320.0,
             uri: "file:///crate/01_midnight_warmup.flac".to_string(),
             cues: vec![
@@ -893,31 +934,31 @@ fn build_sample_crate() -> Vec<TrackMetadata> {
             id: TrackId::new("trk-02"),
             title: "Velvet Pulse".to_string(),
             artist: "Crate Beta".to_string(),
-            bpm: 124.0,
+            bpm: 134.0,
             key: CamelotKey::new(9, CamelotMode::A).expect("valid Camelot key"),
-            energy: 0.62,
+            energy: 0.65,
             duration_secs: 310.0,
             uri: "file:///crate/02_velvet_pulse.flac".to_string(),
             cues: vec![CuePoint::new("Intro", CueKind::Intro, 16.0)],
         },
         TrackMetadata {
             id: TrackId::new("trk-03"),
-            title: "Solaris Lift".to_string(),
+            title: "Solaris Acid".to_string(),
             artist: "Crate Gamma".to_string(),
-            bpm: 126.0,
-            key: CamelotKey::new(9, CamelotMode::B).expect("valid Camelot key"),
-            energy: 0.78,
+            bpm: 136.0,
+            key: CamelotKey::new(10, CamelotMode::A).expect("valid Camelot key"),
+            energy: 0.80,
             duration_secs: 295.0,
-            uri: "file:///crate/03_solaris_lift.flac".to_string(),
+            uri: "file:///crate/03_solaris_acid.flac".to_string(),
             cues: vec![CuePoint::new("Intro", CueKind::Intro, 8.0)],
         },
         TrackMetadata {
             id: TrackId::new("trk-04"),
             title: "Warehouse Peak".to_string(),
             artist: "Crate Delta".to_string(),
-            bpm: 128.0,
-            key: CamelotKey::new(10, CamelotMode::B).expect("valid Camelot key"),
-            energy: 0.90,
+            bpm: 138.0,
+            key: CamelotKey::new(11, CamelotMode::A).expect("valid Camelot key"),
+            energy: 0.92,
             duration_secs: 340.0,
             uri: "file:///crate/04_warehouse_peak.flac".to_string(),
             cues: vec![CuePoint::new("Intro", CueKind::Intro, 4.0)],

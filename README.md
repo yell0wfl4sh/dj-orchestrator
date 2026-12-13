@@ -1,25 +1,34 @@
 # dj-orchestrator
 
-A real-time **AI DJ, Live 4-Stem Techno Remix & FL-Studio Arrangement Engine** written in Rust — built to mix **original Indian / Hindi (and occasional regional & underground techno)** songs with **Demucs GPU 4-stem separation (`drums`, `bass`, `vocals`, `other`)**, transient-locked beat tracking, **editable hot-reloaded `rules.md`**, key-aware FL transitions (`HARMONIC MELODY BLEND` vs `DRUM-BRIDGE DROP` vs `ACAPELLA WORDPLAY`), a Smart Vocal-Boundary Unmute Gate, a 60fps hypnotic Web UI with expandable **FL-Studio 4-Stem Breakdown Viewer**, and a rolling 5-song mood downloader.
+A real-time **AI Club DJ, 4-Stem Mixing Engine & 24/7 Zero-Token Radio Server** written in Rust — engineered for **international underground electronic music** (Amsterdam acid, Berlin hypnotic techno, hardgroove, deep melodic house, and broken-beat electro) with **Demucs GPU 4-stem separation (`drums`, `bass`, `vocals`, `other`)**, zero-drift transient-locked beatgrids, a **deterministic transition router** in `dj-core`, **hot-reloaded `rules.md`**, a 60fps reactive Web UI with **4-Stem Arrangement Viewer**, a **multi-loop headless 24/7 radio broadcaster (`/stream` + optional RTMP)**, and an attached static **Club Radio Website** (`site/` → GitHub Pages).
 
-## Customizable DJ Rulebook (`rules.md`)
+> **Live Radio Website (GitHub Pages):** [https://yell0wfl4sh.github.io/dj-orchestrator/](https://yell0wfl4sh.github.io/dj-orchestrator/)  
+> Zero LLM calls or API tokens at runtime — self-host 24/7 on any low-power Linux box (`~5% CPU`, `~250 MB RAM`) and attach your node URL or deploy directly to YouTube Live / Twitch RTMP.
 
-All DJ style, live remix & pacing instincts live cleanly in [rules.md](rules.md) and **hot-reload live every ~2 seconds** while music plays:
-- **Live 4-Stem Techno Remixing of Originals (`source_mode: originals`):** Fetches original studio songs and remixes them live — steep 24 dB/oct `340 Hz` drums kick-cut + `105 Hz` bass sub-carve, punchy TR-909 kick + pre-LPF saturated mono Berlin sub-rumble (`<114 Hz`), tiered per-stem sidechain ducking, dedicated 3.2:1 vocal compressor + de-harsh EQ, shared studio room + 2.5:1 VCA mixbus glue compressor, and rubato/beatless intro respect (holds the 909 out until the groove lands!).
-- **Never cut a chorus or switch mid-word:** Caps cruise time (`max_play_secs`, shorter `lyrics_heavy_max_secs` for lyrics-heavy songs), holds 100% volume until an active chorus finishes (`let_chorus_complete`), and uses a real-time **Smart Vocal-Boundary Unmute Gate** on incoming `vocals` stems so singers never enter mid-syllable.
-- **Intelligent Key-Aware FL Transitions:**
-  - **Compatible keys (`>= 65%` Camelot match & close BPM) -> `HARMONIC MELODY BLEND`:** Smooth overlapping melodies + vocal-free 4-stem FL loops + dark Berlin bridge pad -> Bar 12 breathless kick cut -> Bar 13 sub-boom Drop Slam.
-  - **Clashing keys (`< 65%`) or wide BPM gap -> `DRUM-BRIDGE DROP`:** Zero melodic dissonance — dub-echoes outgoing vocals/melody out first -> executes a vocal-free tempo glide inside a hypnotic Berlin drum bridge + dark tension pad locked to the incoming track's key -> sweeps incoming hook + unbroken pre-drop vocal pickup -> Bar 12 breathless cut -> Bar 13 chest-hitting sub-boom Drop Slam!
-  - **Occasional `ACAPELLA WORDPLAY`:** Isolates outgoing studio vocals into rhythmic dotted-eighth dub echo before dropping unexpectedly into a hook-linked track.
+## Club Signal Hygiene & Mixing Engine
 
-## How the Mixing Engine Works
+All mixing instincts live cleanly in [rules.md](rules.md) and **hot-reload live every ~2 seconds** while audio streams:
 
-Inspired by hypnotic Berlin/Amsterdam techno & trance DJs (like **KI/KI**) and FL Studio beat-slicing workflows, transitions overlap for **16–24 bars** in four beat-locked stages:
+- **Mastered Low-End Preservation:** Club records keep their native studio kick and sub-bass untouched by default (`smart_kick_engine: false`). When two decks overlap, a strict **single-owner Sub-Bass Mutex (`<100 Hz`)** prevents double-kick mud while a master **elliptical `<120 Hz` sub-bass mono-maker** locks phase coherence (`low_mono_corr >= 0.98`).
+- **Phase-Compensated 4-Band LR4 Isolator (`100 / 400 / 3000 Hz`):** Cascaded 2nd-order all-pass phase compensation guarantees flat unity summing and zero comb filtering when isolated vocals bypass resonant DJ filters.
+- **Dynamic `220 Hz` Overlap Mud Carve:** Automatically scoops `-3.0 dB` at `220 Hz` during dual-deck blends and releases cleanly while cruising.
+- **Strict Binary Hypermeter (`4 / 8 / 16 / 32 / 64` bars):** Every transition locks to binary club phrasing anchored to real tracked downbeats (`bar_times` binary search — zero mid-track drift).
+- **Deterministic Acoustic Transition Router (`dj-core`):**
+  - **`PHRASE BASS SWAP` (`16` bars):** Equal-power phrase blend with an instantaneous Beat-1 single-owner sub swap.
+  - **`ARCHITECTURAL BLEND` (`32` bars):** Extended equal-power hypnotic blend with low-mid sculpting for minimal/warehouse techno.
+  - **`BEAT-1 DROP SLAM` (`8–16` bars):** High-passed tease and tight tension breath into a full-band Beat-1 arrival.
+  - **`SNARE-LOCK BLEND` (`8–16` bars):** Isolates `<220 Hz` on incoming broken-beat/electro cuts before a clean Beat-1 handoff.
+  - **`FILTER ECHO DISSOLVE` (`8–16` bars):** Resonant HPF + warm `3.5 kHz`-damped dub delay dissolve for wide tempo jumps or harmonic clashes without loudness cavities.
+  - **`HARD CUT SLAM` (`4–8` bars):** Crisp Beat-1 cut preventing dual-vocal clashes or injecting rapid floor contrast.
+- **Multi-Scale Club Energy Arcs & Directional Harmony:** Crates order along tempo-clustered `ClubArc` macro/meso energy curves with harmonic-rigidity-gated directional Camelot scoring, chroma continuity, and vocal-cooldown spacing.
 
-1. **Phase 1 — Tease in Background (Bars 1–6):** Incoming track locks sample-accurately to Beat 1 and glides in tempo toward the master clock. Its **Sub/Kick band (`< 140 Hz`) is killed** while its Hindi vocals/melody and highs bloom through a resonant high-pass sweep.
-2. **Phase 2 — FL Beat Break & Kick Loop (Bars 7–10):** Outgoing deck captures a **click-free 1-bar / 2-bar beat-locked loop**, isolating its kicks and percussion while carving out mid-range vocals so the incoming track's vocals/melody take center stage. A phase-locked **909 techno kick/hat percussion bed** reinforces the pulse so dancefloor energy never dips.
-3. **Phase 3 — Tension Build & Downbeat Bass Swap (Bars 11–12):** Outgoing loop halves into a tight FL build roll with tempo-synced dotted-eighth dub echo, then on the **exact Bar 13 downbeat** the bass swaps instantaneously (`Outgoing Sub -> 0`, `Incoming Sub -> 1.0`). Zero muddy double kicks.
-4. **Phase 4 — Ghost Echo Ride-Out (Bars 13–16):** Outgoing percussion & dub-delay tail sweep up through a resonant high-pass filter and dissolve cleanly under the incoming groove.
+## Built-In International Club Moods
+
+- **`amsterdam-acid`** *(default)* — Amsterdam warehouse acid, 90s trance euphoria & peak-time 136–148 BPM club cuts
+- **`berlin-hypnotic`** — Deep Berlin hypnotic warehouse techno & modular 32-bar architectural blends (126–136 BPM)
+- **`groove-techno`** — Relentless percussive hardgroove & locked rolling techno (136–144 BPM)
+- **`deep-melodic`** — Warm melodic house, progressive underground & late-night club narratives (118–130 BPM)
+- **`broken-electro`** — Raw analog electro, breakbeat techno & UK bass snare-locked club cuts (124–138 BPM)
 
 ## Workspace Layout
 
@@ -27,71 +36,94 @@ Inspired by hypnotic Berlin/Amsterdam techno & trance DJs (like **KI/KI**) and F
 dj-orchestrator/
 ├── Cargo.toml                  # Cargo workspace root
 ├── crates/
-│   ├── dj-core/                # Pure Rust domain model, Camelot harmonic scoring & planner (zero deps)
-│   ├── dj-audio/               # Real-time DSP & mixing engine:
+│   ├── dj-core/                # Zero-dependency decision brain: directional Camelot, ClubArc, transition router & rules
+│   ├── dj-audio/               # Real-time 44.1 kHz DSP & dual-deck club mixing engine:
 │   │   └── src/
-│   │       ├── analysis.rs     # BPM, downbeat phase, Camelot key, cues & auto-gain loudness
-│   │       ├── stems.rs        # Demucs 4-stem loader, transient-locked BeatGrid & FL arrangement sections
-│   │       ├── dsp.rs          # 4-band LR4 isolator, resonant DJ filter, dub delay, VCA glue bus, limiter
-│   │       ├── slicer.rs       # FL-style vocal-free loop slicer, 909 + saturated Berlin rumble, riser & drop boom
-│   │       ├── deck_player.rs  # 4-stem deck, per-stem HPF/sidechain, vocal compressor & smart vocal unmute gate
-│   │       ├── mixer.rs        # Dual-deck AutoDjEngine with key-aware FL transition choreography
-│   │       └── io.rs           # Symphonia decoder (MP3/WAV/FLAC/OGG/M4A), cpal live output, WAV export
-│   ├── dj-curator/             # Mood profiles (Hindi/Indian + techno) & rolling 5-song yt-dlp downloader
+│   │       ├── analysis.rs     # Wide-range BPM (70–185), zero-drift bar_times, club telemetry & unified K-weighted gain
+│   │       ├── stems.rs        # Demucs 4-stem loader, transient-locked BeatGrid & arrangement sections
+│   │       ├── dsp.rs          # Phase-compensated 100/400/3k LR4 isolator, <120Hz sub mono-maker, 220Hz mud scoop, dub delay, VCA glue & limiter
+│   │       ├── slicer.rs       # Zero-click beat loop slicer & key/tempo-tuned optional auxiliary 909 drum layer
+│   │       ├── deck_player.rs  # 4-stem deck with 10 ms clickless HPF crossfades & all-pass vocal bypass
+│   │       ├── mixer.rs        # Dual-deck AutoDjEngine wired directly to dj-core's transition router
+│   │       └── io.rs           # Symphonia decoder (MP3/WAV/FLAC/OGG/M4A), PolyBLEP club demo synth, cpal live output, WAV export
+│   ├── dj-curator/             # International club mood taxonomy & hygiene-filtered rolling yt-dlp curator
 │   ├── dj-adapters/            # MIDI / OSC / Stdout control backends
-│   └── dj-cli/                 # `dj-orchestrator` live booth CLI, FL-Studio Web UI & offline mix renderer
+│   └── dj-cli/                 # `dj-orchestrator` live booth CLI, headless 24/7 `radio` broadcaster, Web UI & offline renderer
+├── site/                       # Attached Club Radio Website (GitHub Pages + served live at `/` & `/radio`)
+├── deploy/                     # Zero-token 24/7 Linux `systemd` service, launcher script & self-hosting guide
 ├── tools/
-│   └── stem_analyzer.py        # Optional GPU Demucs (`htdemucs`) 4-stem separator & transient beat tracker
+│   ├── stem_analyzer.py        # GPU Demucs (`htdemucs`) 4-stem separator, kick+snare beat tracker & Foote novelty cue analyzer
+│   └── batch_analyze.py        # One-command GPU batch analyzer for pre-building a 24/7 radio crate
+├── rules.md                    # Hot-reloaded club mixing rules
 ├── docs/architecture.md        # Signal flow & architecture notes
-└── .github/workflows/ci.yml    # GitHub Actions CI (fmt, clippy, test)
+└── .github/workflows/
+    ├── ci.yml                  # GitHub Actions CI (fmt, clippy, test)
+    └── pages.yml               # GitHub Pages auto-deploy for `site/`
 ```
 
 ## Quickstart
 
-### Live Auto-DJ Mode + Hypnotic 60fps Booth UI (`http://127.0.0.1:7777`)
+### Live Auto-DJ Mode + 60fps Booth UI (`http://127.0.0.1:7777`)
 
-Requires `yt-dlp` and `ffmpeg` on `PATH` (WinGet installs are auto-discovered) for automatic mood-based downloading:
+Requires `yt-dlp` and `ffmpeg` on `PATH` for rolling mood curation:
 
 ```powershell
-# Launch live speaker mixing + hypnotic Web UI (opens in browser automatically with --open):
-cargo run --release -p dj-cli -- live --mood techno-bollywood --lookahead 5 --open
+# Launch live speaker mixing + Web UI:
+cargo run --release -p dj-cli -- live --mood amsterdam-acid --lookahead 5 --open
 
 # Keyboard shortcuts inside the Web UI:
-#   L     Toggle expanded FL-Studio 4-Stem Arrangement Breakdown Viewer
-#   Z     Toggle Zen mode (ambient full-screen hypnotic visuals)
+#   L     Toggle expanded 4-Stem Arrangement Viewer
+#   Z     Toggle Zen mode (ambient full-screen reactive visuals)
 #   F     Fullscreen
-#   M     Mix Now (trigger 16-bar key-aware FL transition on next bar downbeat)
-#   S     Surprise (trigger Acapella Wordplay vocal-echo pivot)
+#   M     Mix Now (trigger beat-locked phrase transition on next downbeat)
+#   S     Quick Cut (trigger Beat-1 contrast cut)
 #   Space Pause / Resume
-#   Click DRM / BAS / VOC / MEL on either deck to mute/unmute individual stems live!
+#   Click DRM / BAS / VOC / MEL on either deck to mute/unmute individual stems live
 
-# Try other built-in moods or switch moods live inside the browser UI:
+# Explore moods or pass any custom international club prompt:
 cargo run --release -p dj-cli -- moods
-cargo run --release -p dj-cli -- live --mood euphoric-trance --open
-cargo run --release -p dj-cli -- live --mood sufi-hypnotic --record sets/sufi_live.wav --open
-cargo run --release -p dj-cli -- live --mood "monsoon midnight mumbai techno" --open
+cargo run --release -p dj-cli -- live --mood berlin-hypnotic --open
+cargo run --release -p dj-cli -- live --mood groove-techno --record sets/groove_live.wav --open
+cargo run --release -p dj-cli -- live --mood "detroit 3am electro" --open
 ```
 
-### Mix Your Own Local Folder of Songs (Offline)
+### Mix a Local Folder of Tracks (Offline or Live)
 
 ```powershell
 # Live speakers:
-cargo run --release -p dj-cli -- live --local-dir C:\path\to\hindi-tracks --mood techno-bollywood
+cargo run --release -p dj-cli -- live --local-dir C:\path\to\club-crate --mood amsterdam-acid
 
-# Fast offline WAV render:
-cargo run --release -p dj-cli -- render --local-dir C:\path\to\hindi-tracks --out sets/my_mix.wav --duration 300
+# High-speed offline WAV render:
+cargo run --release -p dj-cli -- render --local-dir C:\path\to\club-crate --mood berlin-hypnotic --out sets/my_mix.wav --duration 300
 ```
 
-### Instant Zero-Download Audio Demo (Synthesized Indian Raga + Dhol + 909 Techno)
+### 24/7 Zero-Token Multi-Loop Radio Mode (`/stream` + Attached Website)
+
+Run a continuous headless underground club radio station with nested multi-mood show blocks, anti-repeat crate cooldowns, an embedded 192 kbps MP3 `/stream`, live SSE telemetry, and optional 24/7 YouTube Live / Twitch RTMP push — **zero LLM tokens, zero GPU required at runtime**:
 
 ```powershell
-cargo run --release -p dj-cli -- synth-mix --out sets/kiki_desi_demo.wav --duration 68
+# Instant zero-asset radio test (continuous synthesized PolyBLEP club tracks):
+cargo run --release -p dj-cli -- radio --synth-demo --port 7777
+
+# 24/7 local crate radio with multi-loop mood rotation (open http://127.0.0.1:7777):
+cargo run --release -p dj-cli -- radio --local-dir C:\path\to\crate --bind 0.0.0.0 --port 7777 --public-readonly
+
+# Custom show-block schedule + optional 24/7 YouTube Live / Twitch RTMP push:
+cargo run --release -p dj-cli -- radio --local-dir C:\path\to\crate --schedule "deep-melodic:45,groove-techno:45,amsterdam-acid:60,berlin-hypnotic:60,broken-electro:30" --rtmp-url rtmp://a.rtmp.youtube.com/live2/YOUR_KEY
+```
+
+See [deploy/README.md](deploy/README.md) for headless Linux (`--no-default-features`), `systemd` 24/7 hosting, GPU batch stem preparation (`tools/batch_analyze.py`), and connecting your node to the GitHub Pages website.
+
+### Zero-Download Synthesized Club Demo (Band-Limited PolyBLEP Acid-Techno)
+
+```powershell
+cargo run --release -p dj-cli -- synth-mix --out sets/club_demo.wav --duration 68
 ```
 
 ### Analyze Any Audio File
 
 ```powershell
-cargo run -p dj-cli -- analyze path/to/song.mp3
+cargo run -p dj-cli -- analyze path/to/track.mp3
 ```
 
 ## Tests & Checks

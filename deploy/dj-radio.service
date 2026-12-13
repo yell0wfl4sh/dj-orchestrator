@@ -1,0 +1,27 @@
+[Unit]
+Description=dj-orchestrator 24/7 Zero-Token Underground Club Radio
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/dj-orchestrator
+Environment=RADIO_CRATE_DIR=/opt/dj-orchestrator/audio/radio-crate
+Environment=RADIO_BIND=0.0.0.0
+Environment=RADIO_PORT=7777
+Environment=RADIO_BITRATE=192
+Environment=RADIO_SCHEDULE=deep-melodic:45,groove-techno:45,amsterdam-acid:60,berlin-hypnotic:60,broken-electro:30
+# Optional: set to 1 on ultra-low-RAM (<512 MB) servers to skip 4-stem WAV loading
+Environment=RADIO_STEREO_ONLY=0
+# Optional: protect POST booth endpoints with a Bearer token
+# Environment=DJ_RADIO_ADMIN_TOKEN=change-me
+# Optional: push 24/7 broadcast to YouTube Live / Twitch RTMP
+# Environment=DJ_RADIO_RTMP_URL=rtmp://a.rtmp.youtube.com/live2/YOUR_STREAM_KEY
+ExecStart=/opt/dj-orchestrator/deploy/start-radio.sh
+Restart=always
+RestartSec=3
+MemoryMax=768M
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

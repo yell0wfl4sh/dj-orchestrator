@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Mood-driven Indian/Hindi + techno crate curator and rolling 5-track background downloader"
+description = "International underground club mood curator and rolling 5-track background downloader"
 
 [dependencies]
 dj-core = { path = "../dj-core" }

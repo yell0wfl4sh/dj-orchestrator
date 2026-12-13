@@ -11,14 +11,14 @@ use dj_audio::analysis::chroma_similarity;
 use dj_audio::deck_player::LoadedTrack;
 use dj_audio::mixer::TransitionKind;
 use dj_audio::stems::load_track_with_stems;
-use dj_core::planner::{HarmonicEnergySelector, TrackSelector};
+use dj_core::planner::{EnergyCurve, HarmonicEnergySelector, TrackSelector};
 use dj_core::rules::DjRules;
 use dj_core::track::{TrackId, TrackMetadata};
 use serde::{Deserialize, Serialize};
 
 use crate::mood::MoodProfile;
 
-/// Current download/analysis status of an upcoming song slot in the 5-track lookahead queue.
+/// Current download/analysis status of an upcoming song slot in the rolling lookahead queue.
 #[derive(Debug, Clone)]
 pub struct DownloadStatus {
     pub query: String,
@@ -47,7 +47,7 @@ pub struct PrefetchState {
     pub upcoming_tracks: Vec<UpcomingTrack>,
 }
 
-/// Cleans yt-dlp restricted filenames like `Chhaiyya_Chhaiyya_-_Remix [abc123]` into readable titles.
+/// Cleans yt-dlp restricted filenames like `Acid_Tunnel_-_Original_Mix [abc123]` into readable titles.
 pub fn clean_display_title(raw: &str) -> String {
     let without_id = match raw.rfind(" [") {
         Some(idx) if raw.ends_with(']') => &raw[..idx],
@@ -69,8 +69,8 @@ pub struct TrackReady {
     pub source_query: String,
 }
 
-/// Curator's intelligent selection decision honoring `rules.md` (seamless chroma/harmonic thread
-/// or occasional wordplay/vocal-echo surprise pivot).
+/// Curator's selection decision honoring `rules.md` (directional harmony, tempo continuity,
+/// timbral cohesion, and vocal-cooldown discipline).
 #[derive(Debug, Clone)]
 pub struct TrackSelection {
     pub track: LoadedTrack,
@@ -90,8 +90,6 @@ pub struct RollingDownloaderHandle {
 }
 
 impl RollingDownloaderHandle {
-    /// Spawns a background prefetch worker that keeps `lookahead` (e.g. 5) songs downloaded
-    /// and analyzed ahead for `mood` inside `download_root`.
     pub fn start(
         mood: MoodProfile,
         download_root: PathBuf,
@@ -129,9 +127,11 @@ impl RollingDownloaderHandle {
         }
     }
 
-    /// Picks the best next track honoring `rules.md`:
-    /// - Prioritizes invisible seamless continuity (Camelot key + 12-bin chroma texture + BPM + energy)
-    /// - Occasionally executes a Wordplay / Vocal-Echo Surprise Pivot on shared lyric words or wildcard draws!
+    /// Selects the highest-compatibility next track honoring `rules.md`:
+    /// - Directional Camelot harmony weighted by harmonic rigidity + 12-bin chroma continuity
+    /// - Octave-safe BPM continuity + tempo-cluster penalty
+    /// - Multi-scale energy arc tracking + sub-to-mid timbral continuity
+    /// - Vocal-cooldown guard preventing back-to-back vocal-heavy saturation
     pub fn pop_best_next_with_rules(
         &self,
         current: Option<&LoadedTrack>,
@@ -160,7 +160,6 @@ impl RollingDownloaderHandle {
             });
         };
 
-        // Collect unplayed indices (falling back to all indices if crate loops)
         let unplayed: Vec<usize> = guard
             .iter()
             .enumerate()
@@ -175,74 +174,27 @@ impl RollingDownloaderHandle {
             unplayed
         };
 
-        let surprise_allowed = tracks_since_surprise >= rules.min_tracks_between_surprises
-            && rules.wordplay_surprise_chance > 0.0;
-
-        // 1) Check for explicit shared wordplay hook in titles when surprise pivots are allowed!
-        if surprise_allowed {
-            for &idx in &pool {
-                let cand = &guard[idx].track;
-                if let Some(word) =
-                    rules.shared_wordplay_hook(&curr.metadata.title, &cand.metadata.title)
-                {
-                    let chosen = guard.remove(idx)?;
-                    if let Ok(mut st) = self.state.lock() {
-                        sync_upcoming_state(&mut st, &guard);
-                    }
-                    return Some(TrackSelection {
-                        track: chosen.track,
-                        source_query: chosen.source_query,
-                        kind: TransitionKind::WordplaySurprise,
-                        reason: format!("Wordplay hook '{word}' -> vocal-echo surprise pivot"),
-                        is_surprise: true,
-                    });
-                }
-            }
-        }
-
-        // 2) Score every candidate for invisible seamless sonic continuity (BPM + Camelot + Chroma + Energy)
-        //    with an explicit penalty for jumping beyond `max_bpm_jump_preferred` when closer tracks exist!
-        let weight_sum = (rules.weight_harmonic
-            + rules.weight_chroma_continuity
-            + rules.weight_bpm
-            + rules.weight_energy)
-            .max(f32::EPSILON);
-
+        let ascending = target_energy >= curr.analysis.energy - 0.04;
         let mut scored: Vec<(usize, f32, f32, f32)> = pool
             .iter()
             .map(|&idx| {
                 let cand = &guard[idx].track;
-                let harm = curr.analysis.key.compatibility_with(cand.analysis.key);
-                let chroma = chroma_similarity(&curr.analysis.chroma, &cand.analysis.chroma);
-                let bpm = cand.metadata.bpm_compatibility(curr.analysis.bpm);
-                let energy = (1.0 - (cand.analysis.energy - target_energy.clamp(0.0, 1.0)).abs())
-                    .clamp(0.0, 1.0);
-                let mut total = (harm * rules.weight_harmonic
-                    + chroma * rules.weight_chroma_continuity
-                    + bpm * rules.weight_bpm
-                    + energy * rules.weight_energy)
-                    / weight_sum;
-                let bpm_diff = (cand.analysis.bpm - curr.analysis.bpm).abs();
-                if rules.tempo_cluster_ordering && bpm_diff > rules.max_bpm_jump_preferred {
-                    let over = (bpm_diff - rules.max_bpm_jump_preferred) / 10.0;
-                    total -= 0.45 * over.clamp(0.45, 1.8);
-                } else if rules.tempo_cluster_ordering
-                    && cand.analysis.bpm >= curr.analysis.bpm - 1.5
-                {
-                    total += 0.05;
-                }
+                let (total, chroma, harm) =
+                    score_candidate_pair(curr, cand, target_energy, ascending, rules);
                 (idx, total, chroma, harm)
             })
             .collect();
 
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        // 3) Occasional surprise wildcard pivot (takes you from one song to an unexpected different track!)
+        let contrast_allowed = tracks_since_surprise >= rules.min_tracks_between_surprises
+            && rules.wordplay_surprise_chance > 0.0;
+
+        // If contrast quick-cut is explicitly configured, pick the #2 compatible runner-up
+        // (NEVER the worst track in the crate!) with a Beat-1 ContrastCut trigger.
         let pseudo_roll = deterministic_unit_roll(mix_step, curr.metadata.title.len(), guard.len());
-        if surprise_allowed && scored.len() >= 2 && pseudo_roll < rules.wordplay_surprise_chance {
-            // Pick a contrasting wildcard track (from the lower half of continuity scores!)
-            let wildcard_pos = (scored.len() - 1).max(1);
-            let (idx, _, _, _) = scored[wildcard_pos];
+        if contrast_allowed && scored.len() >= 2 && pseudo_roll < rules.wordplay_surprise_chance {
+            let (idx, _, best_chroma, _) = scored[1];
             let chosen = guard.remove(idx)?;
             if let Ok(mut st) = self.state.lock() {
                 sync_upcoming_state(&mut st, &guard);
@@ -250,23 +202,24 @@ impl RollingDownloaderHandle {
             return Some(TrackSelection {
                 track: chosen.track,
                 source_query: chosen.source_query,
-                kind: TransitionKind::WordplaySurprise,
-                reason: "Vocal-echo surprise wildcard jump".to_string(),
+                kind: TransitionKind::ContrastCut,
+                reason: format!("Beat-1 contrast cut · Chroma {:.0}%", best_chroma * 100.0),
                 is_surprise: true,
             });
         }
 
-        // 4) Default: Invisible Seamless Thread (highest Camelot + Chroma + BPM continuity!)
         let (best_idx, _, best_chroma, _) = scored[0];
         let chosen = guard.remove(best_idx)?;
         if let Ok(mut st) = self.state.lock() {
             sync_upcoming_state(&mut st, &guard);
         }
         let reason = format!(
-            "Seamless thread · Chroma {:.0}% · {}→{}",
+            "Club flow · Chroma {:.0}% · {} -> {} · {:.1} -> {:.1} BPM",
             best_chroma * 100.0,
             curr.analysis.key,
-            chosen.track.analysis.key
+            chosen.track.analysis.key,
+            curr.analysis.bpm,
+            chosen.track.analysis.bpm,
         );
         Some(TrackSelection {
             track: chosen.track,
@@ -277,7 +230,7 @@ impl RollingDownloaderHandle {
         })
     }
 
-    /// Backwards-compatible helper using default rules.
+    /// Backwards-compatible helper using default balanced selector.
     pub fn pop_best_next(
         &self,
         current: Option<&TrackMetadata>,
@@ -385,7 +338,6 @@ fn run_prefetch_loop(
     let mut query_idx = 0usize;
     let mut round = 1usize;
 
-    // Shuffle cached audio files too so every new session starts with a fresh random seed song!
     if let Ok(mut existing) = scan_audio_files(&mood_dir) {
         shuffle_with_seed(&mut existing, &mut rng_seed);
         for path in existing {
@@ -394,7 +346,7 @@ fn run_prefetch_loop(
             }
             if let Ok(mut st) = state.lock() {
                 st.currently_downloading = Some(format!(
-                    "Separating 4 stems (GPU): {}",
+                    "Analyzing 4 stems: {}",
                     clean_display_title(
                         path.file_stem().and_then(|s| s.to_str()).unwrap_or("track")
                     )
@@ -428,7 +380,7 @@ fn run_prefetch_loop(
         let query = if round == 1 {
             base_query.clone()
         } else {
-            format!("{base_query} live version {round}")
+            format!("{base_query} club dub {round}")
         };
         query_idx += 1;
         if query_idx.is_multiple_of(queries.len()) {
@@ -447,7 +399,7 @@ fn run_prefetch_loop(
                 }
                 if let Ok(mut st) = state.lock() {
                     st.currently_downloading = Some(format!(
-                        "Separating 4 stems (GPU): {}",
+                        "Analyzing 4 stems: {}",
                         clean_display_title(
                             path.file_stem().and_then(|s| s.to_str()).unwrap_or("track")
                         )
@@ -480,7 +432,7 @@ fn run_prefetch_loop(
             }
             Ok(None) => {
                 if let Ok(mut st) = state.lock() {
-                    st.last_error = Some(format!("No matching track found for '{query}'"));
+                    st.last_error = Some(format!("No matching club track found for '{query}'"));
                 }
             }
             Err(err) => {
@@ -537,7 +489,8 @@ fn push_ready(
     }
 }
 
-/// Downloads a single track (90s–9min) matching `query` via `yt-dlp` into `out_dir`.
+/// Downloads a single full-length club track (`150s–660s`) matching `query` via `yt-dlp`,
+/// strictly filtering out DJ sets, podcasts, making-of clips, 8D rips, and karaoke/covers.
 fn download_track_via_ytdlp(query: &str, out_dir: &Path) -> Result<Option<PathBuf>, String> {
     let ytdlp = resolve_binary("yt-dlp.exe", "yt-dlp");
     let ffmpeg_dir =
@@ -547,7 +500,7 @@ fn download_track_via_ytdlp(query: &str, out_dir: &Path) -> Result<Option<PathBu
         .to_string_lossy()
         .to_string();
 
-    let search_arg = format!("ytsearch3:{query}");
+    let search_arg = format!("ytsearch5:{query}");
     let mut cmd = Command::new(&ytdlp);
     cmd.args([
         "--no-playlist",
@@ -559,9 +512,9 @@ fn download_track_via_ytdlp(query: &str, out_dir: &Path) -> Result<Option<PathBu
         "--audio-quality",
         "0",
         "--match-filter",
-        "duration >= 110 & duration <= 480",
+        "duration >= 150 & duration <= 660",
         "--reject-title",
-        "(?i)(making|behind the scenes|interview|reaction|trailer|teaser|status|8d audio|slowed|reverb|jukebox|full album|nonstop|mashup|karaoke|instrumental cover|tutorial)",
+        "(?i)(making of|behind the scenes|interview|reaction|trailer|teaser|podcast|full set|live set|boiler room|hör|hor berlin|mixtape|dj set|radio show|8d audio|slowed|reverb|jukebox|full album|nonstop|mashup|karaoke|instrumental cover|tutorial)",
         "--restrict-filenames",
         "--no-overwrites",
         "--print",
@@ -570,6 +523,9 @@ fn download_track_via_ytdlp(query: &str, out_dir: &Path) -> Result<Option<PathBu
         &template,
     ]);
 
+    if Command::new("node").arg("--version").output().is_ok() {
+        cmd.args(["--js-runtimes", "node"]);
+    }
     if let Some(dir) = &ffmpeg_dir {
         cmd.args(["--ffmpeg-location", &dir.to_string_lossy()]);
     }
@@ -580,7 +536,6 @@ fn download_track_via_ytdlp(query: &str, out_dir: &Path) -> Result<Option<PathBu
         .map_err(|e| format!("failed to launch '{ytdlp}': {e} (install yt-dlp & ffmpeg)"))?;
 
     if !output.status.success() {
-        // yt-dlp exits with status 101 when `--max-downloads 1` cleanly finishes after 1 file!
         let stdout_check = String::from_utf8_lossy(&output.stdout);
         let downloaded_ok = stdout_check
             .lines()
@@ -651,21 +606,31 @@ fn find_file_bounded(dir: &Path, target_name: &str, max_depth: usize) -> Option<
     None
 }
 
-/// Scans a local folder for audio files, decodes & analyzes them, and sorts them into a
-/// smooth tempo-clustered & harmonically coherent DJ set using default [`DjRules`].
+/// Scans a local folder and orders tracks using default [`DjRules`] and a steady energy target.
 pub fn load_local_crate(dir: &Path, target_energy: f32) -> Result<Vec<LoadedTrack>, String> {
     load_local_crate_with_rules(dir, target_energy, &DjRules::default())
 }
 
-/// Scans a local folder for audio files, decodes & analyzes them, and orders them honoring `rules.md`:
-/// - When `rules.tempo_cluster_ordering` is `true`, builds a deterministic, smooth ascending club
-///   BPM arc starting inside `[min_bpm - 4, max_bpm + 4]` (e.g. `118 -> 118 -> 125 -> 126 BPM`)
-///   so consecutive songs NEVER whiplash `118 -> 90 -> 118`!
-/// - Evaluates candidate starting tracks inside the lower club cluster by 4-track chain quality
-///   (BPM smoothness + Camelot harmonic match + chroma continuity + energy).
+/// Backwards-compatible wrapper accepting a scalar `target_energy`.
 pub fn load_local_crate_with_rules(
     dir: &Path,
     target_energy: f32,
+    rules: &DjRules,
+) -> Result<Vec<LoadedTrack>, String> {
+    load_local_crate_with_curve(
+        dir,
+        &EnergyCurve::Steady {
+            target: target_energy,
+        },
+        rules,
+    )
+}
+
+/// Scans a local folder for audio files, analyzes them, and orders them along `energy_curve`
+/// honoring tempo clustering, directional Camelot harmony, timbral continuity, and vocal cooldown.
+pub fn load_local_crate_with_curve(
+    dir: &Path,
+    energy_curve: &EnergyCurve,
     rules: &DjRules,
 ) -> Result<Vec<LoadedTrack>, String> {
     let files = scan_audio_files(dir)?;
@@ -697,12 +662,13 @@ pub fn load_local_crate_with_rules(
         );
         let mut ordered = Vec::with_capacity(loaded.len());
         let mut played = HashSet::new();
-        let mut seed = fresh_session_seed();
-        let first_idx = (next_rand_u64(&mut seed) as usize) % loaded.len();
-        let first = loaded.swap_remove(first_idx);
+        let total = loaded.len();
+        let first = loaded.swap_remove(0);
         played.insert(first.metadata.id.clone());
         ordered.push(first);
         while !loaded.is_empty() {
+            let progress = ordered.len() as f32 / total.max(1) as f32;
+            let target_energy = energy_curve.target_at(progress);
             let current = &ordered[ordered.len() - 1].metadata;
             let refs: Vec<&TrackMetadata> = loaded.iter().map(|t| &t.metadata).collect();
             let next_idx = selector
@@ -716,9 +682,6 @@ pub fn load_local_crate_with_rules(
         return Ok(ordered);
     }
 
-    // Tempo-clustered club arc ordering:
-    // Prefer opening inside the club floor window [min_bpm - 4, max_bpm + 4], near its lower edge,
-    // maximizing the 4-song transition chain score (tempo continuity + harmonic + chroma).
     let club_indices: Vec<usize> = loaded
         .iter()
         .enumerate()
@@ -733,6 +696,7 @@ pub fn load_local_crate_with_rules(
         club_indices
     };
 
+    let opening_energy = energy_curve.target_at(0.0);
     let min_pool_bpm = start_pool
         .iter()
         .map(|&i| loaded[i].analysis.bpm)
@@ -740,11 +704,11 @@ pub fn load_local_crate_with_rules(
 
     let mut best_order: Option<(f32, Vec<usize>)> = None;
     for &start_idx in &start_pool {
-        // Favor openers in the lower half of the club tempo cluster so energy climbs upward
-        let opener_bpm = loaded[start_idx].analysis.bpm;
-        let opener_penalty = ((opener_bpm - min_pool_bpm) / 16.0).max(0.0) * 0.25;
-        let (chain_score, order) = greedy_tempo_chain(&loaded, start_idx, target_energy, rules, 4);
-        let total = chain_score - opener_penalty;
+        let opener = &loaded[start_idx];
+        let bpm_pen = ((opener.analysis.bpm - min_pool_bpm) / 16.0).max(0.0) * 0.22;
+        let energy_pen = (opener.analysis.energy - opening_energy).abs() * 0.25;
+        let (chain_score, order) = greedy_club_arc_chain(&loaded, start_idx, energy_curve, rules);
+        let total = chain_score - bpm_pen - energy_pen;
         if best_order
             .as_ref()
             .is_none_or(|(best_s, _)| total > *best_s)
@@ -767,19 +731,27 @@ pub fn load_local_crate_with_rules(
     Ok(ordered)
 }
 
-fn pair_transition_score(
+fn score_candidate_pair(
     curr: &LoadedTrack,
     cand: &LoadedTrack,
     target_energy: f32,
+    ascending: bool,
     rules: &DjRules,
-) -> f32 {
+) -> (f32, f32, f32) {
     let weight_sum = (rules.weight_harmonic
         + rules.weight_chroma_continuity
         + rules.weight_bpm
         + rules.weight_energy)
         .max(f32::EPSILON);
 
-    let harm = curr.analysis.key.compatibility_with(cand.analysis.key);
+    let rigidity = curr
+        .analysis
+        .harmonic_rigidity
+        .max(cand.analysis.harmonic_rigidity);
+    let harm = curr
+        .analysis
+        .key
+        .directional_compatibility(cand.analysis.key, ascending, rigidity);
     let chroma = chroma_similarity(&curr.analysis.chroma, &cand.analysis.chroma);
     let bpm = cand.metadata.bpm_compatibility(curr.analysis.bpm);
     let energy =
@@ -791,23 +763,39 @@ fn pair_transition_score(
         + energy * rules.weight_energy)
         / weight_sum;
 
+    // Tempo jump discipline
     let bpm_diff = (cand.analysis.bpm - curr.analysis.bpm).abs();
-    if bpm_diff > rules.max_bpm_jump_preferred {
-        let over = (bpm_diff - rules.max_bpm_jump_preferred) / 10.0;
-        total -= 0.45 * over.clamp(0.45, 1.8);
-    } else if cand.analysis.bpm >= curr.analysis.bpm - 1.5 {
-        // Gentle upward club progression bonus
-        total += 0.06;
+    if rules.tempo_cluster_ordering && bpm_diff > rules.max_bpm_jump_preferred {
+        let over = (bpm_diff - rules.max_bpm_jump_preferred) / 8.0;
+        total -= 0.42 * over.clamp(0.35, 1.8);
+    } else if rules.tempo_cluster_ordering
+        && ascending
+        && cand.analysis.bpm >= curr.analysis.bpm - 1.5
+    {
+        total += 0.04;
     }
-    total
+
+    // Sub-to-mid timbral continuity (avoid jarring thin <-> sub-heavy jumps)
+    let timbre_delta = (cand.analysis.sub_to_mid_db - curr.analysis.sub_to_mid_db).abs();
+    if timbre_delta > 6.0 {
+        total -= ((timbre_delta - 6.0) / 14.0).clamp(0.0, 0.25);
+    }
+
+    // Vocal-cooldown guard: avoid stacking back-to-back vocal-heavy records
+    if curr.analysis.vocal_density >= rules.vocal_density_threshold
+        && cand.analysis.vocal_density >= rules.vocal_density_threshold
+    {
+        total -= 0.22;
+    }
+
+    (total, chroma, harm)
 }
 
-fn greedy_tempo_chain(
+fn greedy_club_arc_chain(
     tracks: &[LoadedTrack],
     start_idx: usize,
-    target_energy: f32,
+    energy_curve: &EnergyCurve,
     rules: &DjRules,
-    score_first_n: usize,
 ) -> (f32, Vec<usize>) {
     let mut used = vec![false; tracks.len()];
     let mut order = Vec::with_capacity(tracks.len());
@@ -815,14 +803,19 @@ fn greedy_tempo_chain(
     order.push(start_idx);
 
     let mut chain_score = 0.0_f32;
+    let score_cap = tracks.len().min(6);
     while order.len() < tracks.len() {
+        let progress = order.len() as f32 / tracks.len().max(1) as f32;
+        let target_energy = energy_curve.target_at(progress);
+        let ascending = energy_curve.is_ascending(progress);
         let curr = &tracks[*order.last().unwrap()];
+
         let mut best_next: Option<(usize, f32)> = None;
         for (i, cand) in tracks.iter().enumerate() {
             if used[i] {
                 continue;
             }
-            let s = pair_transition_score(curr, cand, target_energy, rules);
+            let (s, _, _) = score_candidate_pair(curr, cand, target_energy, ascending, rules);
             if best_next.is_none_or(|(_, bs)| s > bs) {
                 best_next = Some((i, s));
             }
@@ -830,7 +823,7 @@ fn greedy_tempo_chain(
         let Some((next_i, next_s)) = best_next else {
             break;
         };
-        if order.len() < score_first_n {
+        if order.len() < score_cap {
             chain_score += next_s;
         }
         used[next_i] = true;
@@ -849,7 +842,6 @@ fn fresh_session_seed() -> u64 {
 }
 
 fn next_rand_u64(state: &mut u64) -> u64 {
-    // SplitMix64 PRNG for crisp session-unique Fisher-Yates shuffles.
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

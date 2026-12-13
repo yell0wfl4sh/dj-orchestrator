@@ -4,14 +4,14 @@ use dj_core::deck::DeckId;
 use dj_core::track::TrackMetadata;
 
 use crate::analysis::TrackAnalysis;
-use crate::dsp::{BandGains, Biquad, DjFilter, DubDelay, FourBandIsolator};
+use crate::dsp::{AllPassPhaseMatcher, BandGains, Biquad, DjFilter, DubDelay, FourBandIsolator};
 use crate::slicer::BeatLoopSlice;
 use crate::stems::{ArrangementSection, BeatGrid, StemBuffers, StemGains, StemWaveforms};
 use crate::{sample_cubic, AudioBuffer, ENGINE_SAMPLE_RATE};
 
 /// Loaded audio track ready for zero-allocation real-time playback on a deck.
 ///
-/// Supports full 4-stem studio playback (`drums`, `bass`, `vocals`, `other`) with exact
+/// Supports 4-stem studio playback (`drums`, `bass`, `vocals`, `other`) with exact
 /// tracked `BeatGrid` timestamps, or graceful fallback to a single stereo `AudioBuffer`.
 #[derive(Debug, Clone)]
 pub struct LoadedTrack {
@@ -58,45 +58,15 @@ impl LoadedTrack {
         self.analysis.drop_secs
     }
 
-    /// Computes an exact bar-aligned, phrase-safe entry point so the track's true high-impact Drop
-    /// (or first Chorus drop when preceded by a groove build!) lands cleanly on the downbeat Bass
-    /// Swap — NEVER starting in a 20s beatless ambient intro and NEVER dropping the needle mid-word!
+    /// Computes a bar-aligned, phrase-safe entry point so the incoming track enters on a clean
+    /// opening groove or pre-drop phrase without landing mid-vocal or skipping past the intro body.
     pub fn drop_aligned_entry_secs(&self, tease_beats: f64, skip_slow_intros: bool) -> f64 {
         let beat_secs = 60.0 / f64::from(self.analysis.bpm.max(60.0));
         let bv = &self.analysis.bar_vocal_level;
         let bd = &self.analysis.bar_kick_level;
-        let bc = &self.analysis.bar_is_chorus;
 
-        // 1) Resolve true club impact target: if `drop_secs` is an early instrumental/SFX hit
-        //    followed within <= 12 bars by the track's first real CHORUS backed by steady drums,
-        //    target that Chorus Drop so the pre-chorus groove builds directly into Bar 13 Beat 1!
-        let mut target_drop_secs = self.analysis.drop_secs;
-        if skip_slow_intros && bc.len() >= 10 && bd.len() >= 10 {
-            let d_bar = self
-                .analysis
-                .bar_index_at(self.analysis.drop_secs)
-                .min(bc.len() - 1);
-            if !bc[d_bar] {
-                let search_hi = (d_bar + 12).min(bc.len() - 1);
-                if let Some(chor_bar) = ((d_bar + 1)..=search_hi).find(|&b| bc[b]) {
-                    let pre_lo = chor_bar.saturating_sub(4);
-                    let pre_avg_d = bd[pre_lo..chor_bar].iter().sum::<f32>()
-                        / (chor_bar - pre_lo).max(1) as f32;
-                    if pre_avg_d >= 0.40 {
-                        target_drop_secs = self
-                            .beat_grid
-                            .beat_times
-                            .get(chor_bar * 4)
-                            .copied()
-                            .unwrap_or(
-                                self.analysis.first_beat_secs + chor_bar as f64 * beat_secs * 4.0,
-                            );
-                    }
-                }
-            }
-        }
+        let target_drop_secs = self.analysis.drop_secs;
 
-        // 2) Compute earliest sustained groove floor (skip beatless ambient / SFX intros!)
         let mut floor = if skip_slow_intros {
             self.analysis.first_beat_secs
         } else {
@@ -104,13 +74,14 @@ impl LoadedTrack {
         };
         if skip_slow_intros && bd.len() >= 6 {
             if let Some(groove_bar) = (0..bd.len().saturating_sub(3))
-                .find(|&b| bd[b] >= 0.35 && bd[b + 1] >= 0.35 && bd[b + 2] >= 0.35)
+                .find(|&b| bd[b] >= 0.30 && bd[b + 1] >= 0.30 && bd[b + 2] >= 0.30)
             {
                 let g_secs = self
-                    .beat_grid
-                    .beat_times
-                    .get(groove_bar * 4)
+                    .analysis
+                    .bar_times
+                    .get(groove_bar)
                     .copied()
+                    .or_else(|| self.beat_grid.beat_times.get(groove_bar * 4).copied())
                     .unwrap_or(self.analysis.first_beat_secs + groove_bar as f64 * beat_secs * 4.0);
                 if g_secs <= target_drop_secs {
                     floor = floor.max(g_secs);
@@ -119,13 +90,14 @@ impl LoadedTrack {
         }
 
         let desired = target_drop_secs - tease_beats * beat_secs;
-        let raw_entry = if desired >= floor { desired } else { floor };
+        let max_entry = (self.buffer.duration_secs() * 0.32).max(floor);
+        let raw_entry = if desired >= floor { desired } else { floor }.min(max_entry);
         let snapped = self
             .beat_grid
             .snap_to_bar(raw_entry)
             .clamp(0.0, (self.buffer.duration_secs() - 4.0).max(0.0));
 
-        // 3) Phrase-boundary vocal guard: never drop the needle in the middle of an ongoing sung phrase!
+        // Phrase-boundary vocal guard: never drop the needle mid-syllable.
         if bv.len() >= 8 {
             let b0 = self.analysis.bar_index_at(snapped).min(bv.len() - 1);
             let mid_phrase = bv[b0] >= 0.28 && b0 > 0 && bv[b0 - 1] >= 0.28;
@@ -149,10 +121,11 @@ impl LoadedTrack {
                 }
                 if let Some(clean_b) = best_bar {
                     let bar_t = self
-                        .beat_grid
-                        .beat_times
-                        .get(clean_b * 4)
+                        .analysis
+                        .bar_times
+                        .get(clean_b)
                         .copied()
+                        .or_else(|| self.beat_grid.beat_times.get(clean_b * 4).copied())
                         .unwrap_or(
                             self.analysis.first_beat_secs + clean_b as f64 * beat_secs * 4.0,
                         );
@@ -171,20 +144,20 @@ struct StemLoopSet {
     other: BeatLoopSlice,
 }
 
-/// Real-time vocal-purity & playback parameters passed per sample from the mixer to each deck.
+/// Real-time playback parameters passed per sample from the mixer to each deck.
 #[derive(Debug, Clone, Copy)]
 pub struct DeckPlaybackParams {
-    /// Target BPM assigned to this specific deck (locked independently of master BPM glides!).
+    /// Target BPM assigned to this specific deck.
     pub deck_bpm: f32,
     /// Active instrumental sidechain ducking depth (`0.0..=0.65`).
     pub sidechain_depth: f32,
-    /// Current quarter-note beat phase (`0.0..1.0`) driving rhythmic bass/other ducking.
+    /// Current quarter-note beat phase (`0.0..1.0`).
     pub drum_phase: f64,
-    /// Maximum allowed varispeed pitch shift on vocals (percent, `0.0..=3.0`).
+    /// Maximum allowed varispeed pitch shift (percent, `0.0..=6.0`).
     pub max_vocal_pitch_shift_pct: f32,
     /// Sidechain depth multiplier on the isolated vocal stem (`0.0..=0.05`, default `0.0`).
     pub vocal_sidechain_amount: f32,
-    /// When `true`, `stems.vocals` bypasses `DjFilter` and `FourBandIsolator` completely.
+    /// When `true`, `stems.vocals` bypasses `DjFilter` and passes through phase-matched all-pass.
     pub vocal_filter_bypass: bool,
     /// When `true`, locks `current_rate` bit-for-bit constant whenever vocals are audible.
     pub vocal_glide_lock: bool,
@@ -195,22 +168,21 @@ pub struct DeckPlaybackParams {
 impl Default for DeckPlaybackParams {
     fn default() -> Self {
         Self {
-            deck_bpm: 120.0,
+            deck_bpm: 132.0,
             sidechain_depth: 0.0,
             drum_phase: 0.0,
-            max_vocal_pitch_shift_pct: 2.0,
+            max_vocal_pitch_shift_pct: 3.0,
             vocal_sidechain_amount: 0.0,
             vocal_filter_bypass: true,
             vocal_glide_lock: true,
-            vocal_air_hz: 13_500.0,
+            vocal_air_hz: 14_000.0,
         }
     }
 }
 
-/// Real-time 4-stem FL-Studio stereo DJ deck with rock-steady constant-rate playback (zero
-/// beat-to-beat pitch wobble!), pure studio vocal bus (filter-bypassed, zero vocal sidechain),
-/// vocal-free FL stem looping, 24 dB/oct drums kick-cut HPF, 12 dB/oct bass sub-cut HPF,
-/// 4-band LR4 isolator, smooth DJ filter, and BPM-lockable dub delay.
+/// Real-time 4-stem stereo DJ deck with constant-rate playback, clickless `10 ms` stem HPF
+/// crossfades, phase-compensated vocal filter bypass (zero comb filtering), vocal-free stem
+/// looping, 4-band LR4 (`100/400/3000 Hz`) isolator, smooth DJ filter, and dark dub delay.
 #[derive(Debug, Clone)]
 pub struct AudioDeck {
     pub id: DeckId,
@@ -223,14 +195,17 @@ pub struct AudioDeck {
     vocal_smooth_open: f32,
     stem_current: StemGains,
     stem_target: StemGains,
-    /// User-controlled per-stem FL mutes `[drums, bass, vocals, other]` (`true` = muted).
+    /// User-controlled per-stem mutes `[drums, bass, vocals, other]` (`true` = muted).
     stem_mutes: [bool; 4],
-    /// 24 dB/oct (cascaded 2-stage) 185 Hz HPF on `drums` when 909 kick replaces original kick.
+    /// 24 dB/oct 160 Hz HPF on `drums` with `10 ms` clickless linear crossfade (`drums_hpf_wet`).
     drums_hpf1: Biquad,
     drums_hpf2: Biquad,
-    /// Smooth 12 dB/oct 105 Hz HPF on `bass` — preserves warm 115–240 Hz bass body while clearing <100 Hz sub mud!
+    drums_hpf_wet: f32,
+    /// 12 dB/oct 110 Hz HPF on `bass` with `10 ms` clickless linear crossfade (`bass_hpf_wet`).
     bass_hpf1: Biquad,
-    /// Transparent studio vocal polish: airy top-end LP (`vocal_air_hz`), gentle 3.6 kHz de-harsh, warm 280 Hz body.
+    bass_hpf_wet: f32,
+    hpf_xfade_step: f32,
+    /// Studio vocal polish: airy top-end LP, gentle 3.6 kHz de-harsh, subtle 280 Hz warmth.
     vocals_deharsh_lp: Biquad,
     vocal_air_hz_cached: f32,
     vocals_deharsh_eq: Biquad,
@@ -238,14 +213,13 @@ pub struct AudioDeck {
     vocal_comp_env: f32,
     vocal_comp_atk: f32,
     vocal_comp_rel: f32,
-    /// Rock-steady constant playback rate (ZERO beat-to-beat local_bpm wobble!).
+    /// Phase-compensation all-pass network matching `FourBandIsolator` (0° phase diff -> zero comb!).
+    vocal_phase_matcher: AllPassPhaseMatcher,
     current_rate: f64,
-    /// Smooth vocal-boundary unmute gate: waits for a real breath pause before fading vocals in over ~85 ms.
     vocal_gate_open: bool,
     vocal_gate_wait_samples: u32,
     vocal_quiet_samples: u32,
     vocal_env_fast: f32,
-    /// Subtle 2.6 kHz vocal-pocket carve on `other` melody when vocals are present.
     other_vocal_carve: Biquad,
     isolator: FourBandIsolator,
     filter: DjFilter,
@@ -265,29 +239,31 @@ impl AudioDeck {
             fader: 0.0,
             target_fader: 0.0,
             fader_smooth: 1.0 - (-1.0 / (0.015 * sr)).exp(),
-            // Smooth ~85 ms fade-in for vocal entries so vocals NEVER snap in abruptly mid-word!
             vocal_smooth_open: 1.0 - (-1.0 / (0.085 * sr)).exp(),
             stem_current: StemGains::unity(),
             stem_target: StemGains::unity(),
             stem_mutes: [false; 4],
-            // 24 dB/oct 185 Hz HPF kills 100% of competing <150 Hz kicks while PRESERVING
-            // the original song's snappy 200-350 Hz snare/dhol/tabla groove body!
-            drums_hpf1: Biquad::highpass(sr, 185.0, 0.707),
-            drums_hpf2: Biquad::highpass(sr, 185.0, 0.707),
-            bass_hpf1: Biquad::highpass(sr, 105.0, 0.707),
-            vocals_deharsh_lp: Biquad::lowpass(sr, 13_500.0, 0.707),
-            vocal_air_hz_cached: 13_500.0,
-            vocals_deharsh_eq: Biquad::peaking_eq(sr, 3_600.0, 1.0, -1.2),
-            vocals_warm_eq: Biquad::peaking_eq(sr, 280.0, 0.85, 0.8),
+            drums_hpf1: Biquad::highpass(sr, 160.0, 0.707),
+            drums_hpf2: Biquad::highpass(sr, 160.0, 0.707),
+            drums_hpf_wet: 0.0,
+            bass_hpf1: Biquad::highpass(sr, 110.0, 0.707),
+            bass_hpf_wet: 0.0,
+            // Exact 10 ms linear crossfade step to eliminate HPF toggle clicks!
+            hpf_xfade_step: 1.0 / (0.010 * sr),
+            vocals_deharsh_lp: Biquad::lowpass(sr, 14_000.0, 0.707),
+            vocal_air_hz_cached: 14_000.0,
+            vocals_deharsh_eq: Biquad::peaking_eq(sr, 3_600.0, 1.0, -1.0),
+            vocals_warm_eq: Biquad::peaking_eq(sr, 280.0, 0.85, 0.6),
             vocal_comp_env: 0.0,
             vocal_comp_atk: 1.0 - (-1.0 / (0.018 * sr)).exp(),
             vocal_comp_rel: 1.0 - (-1.0 / (0.180 * sr)).exp(),
+            vocal_phase_matcher: AllPassPhaseMatcher::new(sr),
             current_rate: 1.0,
             vocal_gate_open: true,
             vocal_gate_wait_samples: 0,
             vocal_quiet_samples: 0,
             vocal_env_fast: 0.0,
-            other_vocal_carve: Biquad::peaking_eq(sr, 2_600.0, 1.0, -1.8),
+            other_vocal_carve: Biquad::peaking_eq(sr, 2_600.0, 1.0, -1.5),
             isolator: FourBandIsolator::new(sr),
             filter: DjFilter::new(sr),
             delay: DubDelay::new(sr),
@@ -309,10 +285,13 @@ impl AudioDeck {
         self.stem_mutes = [false; 4];
         self.drums_hpf1.reset();
         self.drums_hpf2.reset();
+        self.drums_hpf_wet = 0.0;
         self.bass_hpf1.reset();
+        self.bass_hpf_wet = 0.0;
         self.vocals_deharsh_lp.reset();
         self.vocals_deharsh_eq.reset();
         self.vocals_warm_eq.reset();
+        self.vocal_phase_matcher.reset();
         self.vocal_comp_env = 0.0;
         self.current_rate = 0.0;
         self.vocal_gate_open = true;
@@ -324,7 +303,7 @@ impl AudioDeck {
         self.isolator.reset();
         self.filter.set_knob(0.0);
         self.filter.reset();
-        self.delay.set_send(0.0, 0.42);
+        self.delay.set_send(0.0, 0.44);
         self.delay.reset();
         prev
     }
@@ -436,7 +415,6 @@ impl AudioDeck {
         self.delay.set_send(send, feedback);
     }
 
-    /// Locks this deck's dub delay tap time to a constant BPM for zipper-free transition echo tails.
     pub fn lock_delay_bpm(&mut self, bpm: f32) {
         self.delay.lock_bpm(bpm);
     }
@@ -445,7 +423,6 @@ impl AudioDeck {
         self.delay.unlock_bpm();
     }
 
-    /// Returns the deck's current actual playback speed ratio (`1.000` = native studio pitch).
     pub fn current_rate(&self) -> f64 {
         if self.current_rate <= 0.0 {
             1.0
@@ -458,9 +435,10 @@ impl AudioDeck {
         self.playhead / f64::from(ENGINE_SAMPLE_RATE)
     }
 
-    /// Returns `(beat_phase_0_to_1, beat_in_bar_0_to_3)` directly from the loaded track's exact
-    /// piecewise `BeatGrid` so live 909 kicks and sidechain pumping stay sample-locked to every beat!
     pub fn grid_beat_position(&self) -> Option<(f64, u8)> {
+        if !self.playing {
+            return None;
+        }
         let track = self.track.as_ref()?;
         let (phase, beat_in_bar, _local_bpm) = track.beat_grid.query(self.position_secs());
         Some((phase, beat_in_bar))
@@ -480,8 +458,6 @@ impl AudioDeck {
         !self.is_looping() && self.playhead >= track.buffer.frames.len() as f64
     }
 
-    /// Engages an FL-style beat-locked loop.
-    /// When real 4 stems are loaded, loops ONLY `drums + bass + other` (100% ZERO vocals bleed!).
     pub fn engage_fl_beat_loop(&mut self, loop_beats: f64, kick_isolation: f32) {
         self.engage_fl_tune_loop(None, loop_beats, kick_isolation);
     }
@@ -567,8 +543,6 @@ impl AudioDeck {
         self.active_stem_loop = None;
     }
 
-    /// Aligns the deck's playhead phase AND bar downbeat (`beat_in_bar`) directly to the master
-    /// groove so Beat 1 of the incoming song lands on the exact millisecond of Beat 1 of the mix!
     pub fn align_to_beat_and_bar(&mut self, master_beat_phase: f64, master_beat_in_bar: u8) {
         let Some(track) = &self.track else {
             return;
@@ -584,7 +558,6 @@ impl AudioDeck {
             (synced_secs * sr).clamp(0.0, track.buffer.frames.len().saturating_sub(1) as f64);
     }
 
-    /// Generates one stereo frame pitch-matched to `master_bpm` using default vocal-purity rules.
     #[inline]
     pub fn next_frame(&mut self, master_bpm: f32) -> [f32; 2] {
         self.next_frame_with_params(DeckPlaybackParams {
@@ -608,8 +581,31 @@ impl AudioDeck {
         })
     }
 
-    /// Generates one stereo frame enforcing constant-rate vocal playback, vocal filter bypass,
-    /// zero vocal sidechain pumping, and natural studio vocal polish.
+    #[inline]
+    fn step_hpf_crossfade(&mut self) {
+        let d_target = if self.stem_target.drums_kick_cut {
+            1.0
+        } else {
+            0.0
+        };
+        if self.drums_hpf_wet < d_target {
+            self.drums_hpf_wet = (self.drums_hpf_wet + self.hpf_xfade_step).min(1.0);
+        } else if self.drums_hpf_wet > d_target {
+            self.drums_hpf_wet = (self.drums_hpf_wet - self.hpf_xfade_step).max(0.0);
+        }
+
+        let b_target = if self.stem_target.bass_sub_cut {
+            1.0
+        } else {
+            0.0
+        };
+        if self.bass_hpf_wet < b_target {
+            self.bass_hpf_wet = (self.bass_hpf_wet + self.hpf_xfade_step).min(1.0);
+        } else if self.bass_hpf_wet > b_target {
+            self.bass_hpf_wet = (self.bass_hpf_wet - self.hpf_xfade_step).max(0.0);
+        }
+    }
+
     #[inline]
     pub fn next_frame_with_params(&mut self, params: DeckPlaybackParams) -> [f32; 2] {
         let c = self.fader_smooth;
@@ -617,11 +613,8 @@ impl AudioDeck {
         self.stem_current.drums += (self.stem_target.drums - self.stem_current.drums) * c;
         self.stem_current.bass += (self.stem_target.bass - self.stem_current.bass) * c;
         self.stem_current.other += (self.stem_target.other - self.stem_current.other) * c;
+        self.step_hpf_crossfade();
 
-        // Smooth vocal-boundary unmute gate:
-        // If mixer muted vocals (`target <= 0.03`), arm gate (`vocal_gate_open = false`).
-        // When mixer later wants vocals IN (`target >= 0.08`), open immediately on a clean breath
-        // (or smoothly fade in over ~85 ms after breath/timeout — NEVER a harsh 12 ms mid-word pop!).
         if self.stem_target.vocals <= 0.03 {
             self.vocal_gate_open = false;
             self.vocal_gate_wait_samples = 0;
@@ -641,8 +634,6 @@ impl AudioDeck {
             } else {
                 self.vocal_quiet_samples = 0;
             }
-            // Open cleanly once we hear >= 35 ms of breath (or instant on start before audio enters),
-            // or after 1.6s max safety cap with gentle 85 ms musical fade-in!
             let clean_breath = self.vocal_quiet_samples >= (ENGINE_SAMPLE_RATE / 28)
                 || (self.vocal_gate_wait_samples <= 4 && self.vocal_env_fast < 0.025);
             let safety_cap = self.vocal_gate_wait_samples > (ENGINE_SAMPLE_RATE * 8) / 5;
@@ -669,14 +660,13 @@ impl AudioDeck {
             return [0.0, 0.0];
         };
 
-        // ROCK-STEADY CONSTANT STUDIO PLAYBACK RATE (ZERO beat-to-beat local_bpm varispeed wobble!):
-        // Uses the track's true global multi-bar BPM, capped strictly at +-max_vocal_pitch_shift_pct,
-        // and completely frozen whenever vocals are audible and vocal_glide_lock is enabled!
         let base_bpm = track.analysis.bpm.clamp(55.0, 200.0);
-        let max_shift = f64::from((params.max_vocal_pitch_shift_pct / 100.0).clamp(0.0, 0.035));
+        let max_shift = f64::from((params.max_vocal_pitch_shift_pct / 100.0).clamp(0.0, 0.065));
         let target_rate = (f64::from(params.deck_bpm) / f64::from(base_bpm))
             .clamp(1.0 - max_shift, 1.0 + max_shift);
-        let vocals_audible = self.stem_current.vocals > 0.02 && self.fader > 0.02;
+        let vocals_audible = self.stem_current.vocals > 0.02
+            && self.fader > 0.02
+            && track.analysis.vocal_density >= 0.25;
         if self.current_rate <= 0.0 {
             self.current_rate = target_rate;
         } else if !(params.vocal_glide_lock && vocals_audible) {
@@ -685,7 +675,6 @@ impl AudioDeck {
         let rate = self.current_rate;
         let gain = track.analysis.auto_gain;
 
-        // Smooth musical sidechain envelope keyed to the 909 kick (carves bass & subtle other ONLY!)
         let sidechain_depth = params.sidechain_depth;
         let sc_pulse = if sidechain_depth > 0.005 {
             (-((params.drum_phase as f32) * 7.5)).exp()
@@ -693,7 +682,6 @@ impl AudioDeck {
             0.0
         };
 
-        // Hot-update studio vocal air lowpass if `rules.md` changed `vocal_air_hz`
         let air_hz = params.vocal_air_hz.clamp(11_000.0, 16_000.0);
         if (air_hz - self.vocal_air_hz_cached).abs() > 100.0 {
             self.vocal_air_hz_cached = air_hz;
@@ -702,15 +690,22 @@ impl AudioDeck {
         }
 
         if let Some(stem_loop) = &mut self.active_stem_loop {
-            // 4-stem FL Loop: VOCALS are 100% muted inside loops so words NEVER stutter!
-            let mut d = stem_loop.drums.next_frame(rate);
-            if self.stem_target.drums_kick_cut {
-                d = self.drums_hpf2.process(self.drums_hpf1.process(d));
-            }
-            let mut b = stem_loop.bass.next_frame(rate);
-            if self.stem_target.bass_sub_cut {
-                b = self.bass_hpf1.process(b);
-            }
+            let d_dry = stem_loop.drums.next_frame(rate);
+            let d_wet = self.drums_hpf2.process(self.drums_hpf1.process(d_dry));
+            let dw = self.drums_hpf_wet;
+            let d = [
+                d_dry[0] * (1.0 - dw) + d_wet[0] * dw,
+                d_dry[1] * (1.0 - dw) + d_wet[1] * dw,
+            ];
+
+            let b_dry = stem_loop.bass.next_frame(rate);
+            let b_wet = self.bass_hpf1.process(b_dry);
+            let bw = self.bass_hpf_wet;
+            let b = [
+                b_dry[0] * (1.0 - bw) + b_wet[0] * bw,
+                b_dry[1] * (1.0 - bw) + b_wet[1] * bw,
+            ];
+
             let o = stem_loop.other.next_frame(rate);
             let gd = self.stem_current.drums;
             let gb =
@@ -728,18 +723,25 @@ impl AudioDeck {
         }
 
         if let Some(stems) = &track.stems {
-            let mut d = sample_cubic(&stems.drums.frames, self.playhead);
-            if self.stem_target.drums_kick_cut {
-                d = self.drums_hpf2.process(self.drums_hpf1.process(d));
-            }
-            let mut b = sample_cubic(&stems.bass.frames, self.playhead);
-            if self.stem_target.bass_sub_cut {
-                b = self.bass_hpf1.process(b);
-            }
+            let d_dry = sample_cubic(&stems.drums.frames, self.playhead);
+            let d_wet = self.drums_hpf2.process(self.drums_hpf1.process(d_dry));
+            let dw = self.drums_hpf_wet;
+            let d = [
+                d_dry[0] * (1.0 - dw) + d_wet[0] * dw,
+                d_dry[1] * (1.0 - dw) + d_wet[1] * dw,
+            ];
+
+            let b_dry = sample_cubic(&stems.bass.frames, self.playhead);
+            let b_wet = self.bass_hpf1.process(b_dry);
+            let bw = self.bass_hpf_wet;
+            let b = [
+                b_dry[0] * (1.0 - bw) + b_wet[0] * bw,
+                b_dry[1] * (1.0 - bw) + b_wet[1] * bw,
+            ];
+
             let v_raw = sample_cubic(&stems.vocals.frames, self.playhead);
             let v_leveled = [v_raw[0] * gain, v_raw[1] * gain];
 
-            // Track fast ~30 ms leveled vocal envelope BEFORE gating so quiet/loud tracks match!
             let v_abs = v_leveled[0].abs().max(v_leveled[1].abs());
             let env_c = if v_abs > self.vocal_env_fast {
                 0.015
@@ -748,12 +750,10 @@ impl AudioDeck {
             };
             self.vocal_env_fast += (v_abs - self.vocal_env_fast) * env_c;
 
-            // Natural studio vocal polish (airy 13.5 kHz LP, gentle -1.2 dB @ 3.6 kHz, +0.8 dB @ 280 Hz)
             let v_eq = self.vocals_warm_eq.process(
                 self.vocals_deharsh_eq
                     .process(self.vocals_deharsh_lp.process(v_leveled)),
             );
-            // Relaxed transparent vocal leveling compressor (1.8:1, 18ms/180ms, thresh=0.38) — ZERO chatter!
             let v_det = v_eq[0].abs().max(v_eq[1].abs());
             let v_coeff = if v_det > self.vocal_comp_env {
                 self.vocal_comp_atk
@@ -772,8 +772,7 @@ impl AudioDeck {
             let v = [v_eq[0] * v_comp, v_eq[1] * v_comp];
 
             let o_raw = sample_cubic(&stems.other.frames, self.playhead);
-            // Carve a gentle 2.6 kHz pocket in `other` when vocals are active so lyrics sit effortlessly upfront!
-            let o = if self.stem_current.vocals > 0.35 {
+            let o = if self.stem_current.vocals > 0.35 && track.analysis.vocal_density >= 0.30 {
                 self.other_vocal_carve.process(o_raw)
             } else {
                 o_raw
@@ -785,7 +784,6 @@ impl AudioDeck {
             }
 
             let gd = self.stem_current.drums;
-            // Sidechain carves BASS & gentle OTHER ONLY; VOCALS obey vocal_sidechain_amount (default 0.0!)
             let gb =
                 self.stem_current.bass * (1.0 - sidechain_depth * 1.65 * sc_pulse).clamp(0.25, 1.0);
             let go = self.stem_current.other
@@ -801,12 +799,14 @@ impl AudioDeck {
             let voc_scaled = [v[0] * gv, v[1] * gv];
 
             let with_fader = if params.vocal_filter_bypass {
-                // PURE STUDIO VOCAL BUS: instruments ride isolator + DJ filter; vocals stay 100% pure!
+                // Phase-compensated vocal bypass: instruments ride LR4 isolator + DJ filter;
+                // vocals pass through exact matching LR4 all-pass network (zero comb filtering!).
                 let inst_eqed = self.isolator.process(inst_leveled);
                 let inst_filtered = self.filter.process(inst_eqed);
+                let voc_aligned = self.vocal_phase_matcher.process(voc_scaled);
                 [
-                    (inst_filtered[0] + voc_scaled[0]) * self.fader,
-                    (inst_filtered[1] + voc_scaled[1]) * self.fader,
+                    (inst_filtered[0] + voc_aligned[0]) * self.fader,
+                    (inst_filtered[1] + voc_aligned[1]) * self.fader,
                 ]
             } else {
                 let sum = [
@@ -820,7 +820,7 @@ impl AudioDeck {
             return self.delay.process(with_fader);
         }
 
-        // Stereo fallback (no stems): cap ducking tightly when vocals are active so voices never pump!
+        // Stereo fallback (no stems)
         let raw = if let Some(loop_slice) = &mut self.active_loop {
             let s = loop_slice.next_frame(rate);
             let duck = (1.0 - sidechain_depth * 0.65 * sc_pulse).clamp(0.55, 1.0);

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Real-time DJ audio engine: BPM/key analysis, 4-band LR4 isolator, FL beat slicer/kick looper, KI/KI-style transitions, and live playback"
+description = "Real-time club DJ audio engine: BPM/key analysis, phase-compensated 4-band LR4 isolator, elliptical sub-mono bus, beat loop slicer, and live playback"
 
 [features]
 default = ["live-audio"]

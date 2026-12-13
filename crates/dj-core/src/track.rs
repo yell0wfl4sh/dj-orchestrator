@@ -54,7 +54,21 @@ impl CamelotKey {
         }
     }
 
-    /// Returns a harmonic compatibility score in `0.0..=1.0`.
+    /// Signed circular wheel movement from `self` to `other` in `-5..=6`.
+    ///
+    /// Positive values move clockwise (energy lift, e.g. `+1` fifth or `+2` whole-tone boost);
+    /// negative values move counter-clockwise (decompression/cooldown, e.g. `-1`).
+    pub fn signed_wheel_delta(self, other: Self) -> i8 {
+        let a = i16::from(self.number);
+        let b = i16::from(other.number);
+        let mut d = (b - a).rem_euclid(12);
+        if d > 6 {
+            d -= 12;
+        }
+        d as i8
+    }
+
+    /// Returns a symmetric harmonic compatibility score in `0.0..=1.0`.
     ///
     /// - Same key: `1.0`
     /// - Adjacent wheel position (+/-1, same mode) or relative major/minor (same number): `0.9`
@@ -73,6 +87,47 @@ impl CamelotKey {
             (2, false) => 0.4,
             _ => 0.15,
         }
+    }
+
+    /// Directional harmonic compatibility weighted by harmonic rigidity (`0.0..=1.0`).
+    ///
+    /// - During ascending set phases (`ascending == true`), clockwise `+1` / `+2` lifts receive a
+    ///   subtle musical progression bonus.
+    /// - During release/valley phases (`ascending == false`), `-1` and relative `A <-> B`
+    ///   modulations are favored.
+    /// - When `harmonic_rigidity` is low (percussive / minimal techno tools), key-distance
+    ///   penalties soften cleanly so groove-focused transitions are never blocked falsely.
+    pub fn directional_compatibility(
+        self,
+        other: Self,
+        ascending: bool,
+        harmonic_rigidity: f32,
+    ) -> f32 {
+        let base = self.compatibility_with(other);
+        let delta = self.signed_wheel_delta(other);
+        let same_mode = self.mode == other.mode;
+
+        let dir_bonus = if ascending {
+            match (delta, same_mode) {
+                (1, true) => 0.06,
+                (2, true) => 0.10,
+                (0, false) if self.mode == CamelotMode::A => 0.04,
+                _ => 0.0,
+            }
+        } else {
+            match (delta, same_mode) {
+                (-1, true) => 0.06,
+                (0, false) => 0.05,
+                (-2, true) => 0.04,
+                _ => 0.0,
+            }
+        };
+
+        let directional = (base + dir_bonus).clamp(0.0, 1.0);
+        // Percussive/atonal tracks (rigidity -> 0) relax harmonic penalty toward neutral 0.78.
+        let rig = harmonic_rigidity.clamp(0.0, 1.0);
+        let relaxed_floor = 0.78;
+        (relaxed_floor + (directional - relaxed_floor) * (0.35 + 0.65 * rig)).clamp(0.0, 1.0)
     }
 }
 
@@ -138,8 +193,8 @@ impl TrackMetadata {
 
     /// Computes BPM compatibility in `0.0..=1.0`, accounting for half/double-time matches.
     ///
-    /// Uses a smooth piecewise + exponential tail so wide tempo cliffs (e.g. 27 BPM) always score
-    /// substantially worse than moderate jumps (e.g. 7 BPM), rather than flatlining at 0.0 early.
+    /// Uses a smooth piecewise + exponential tail so wide tempo cliffs always score
+    /// substantially worse than beatmatchable club jumps (`<= 4%`).
     pub fn bpm_compatibility(&self, target_bpm: f32) -> f32 {
         if self.bpm <= 0.0 || target_bpm <= 0.0 {
             return 0.0;
@@ -151,15 +206,15 @@ impl TrackMetadata {
             .map(|candidate| ((candidate - target_bpm).abs() / target_bpm).min(1.0))
             .fold(1.0_f32, f32::min);
 
-        let score = if min_pct_diff <= 0.04 {
-            // 0..4%: vocal-safe natural beatmatch zone (1.00 .. 0.85)
-            1.0 - (min_pct_diff / 0.04) * 0.15
-        } else if min_pct_diff <= 0.10 {
-            // 4..10%: clean drum-bridge climb zone (0.85 .. 0.40)
-            0.85 - ((min_pct_diff - 0.04) / 0.06) * 0.45
+        let score = if min_pct_diff <= 0.035 {
+            // 0..3.5%: tight natural beatmatch zone (1.00 .. 0.88)
+            1.0 - (min_pct_diff / 0.035) * 0.12
+        } else if min_pct_diff <= 0.08 {
+            // 3.5..8%: moderate tempo shift zone (0.88 .. 0.48)
+            0.88 - ((min_pct_diff - 0.035) / 0.045) * 0.40
         } else {
-            // >10%: steep exponential decay so 25-35% cliffs never tie with 10% climbs
-            0.40 * (-((min_pct_diff - 0.10) / 0.10)).exp()
+            // >8%: steep exponential decay so large tempo jumps require explicit dissolve bridges
+            0.48 * (-((min_pct_diff - 0.08) / 0.09)).exp()
         };
         score.clamp(0.0, 1.0)
     }
@@ -174,6 +229,29 @@ mod tests {
         let twelve_a = CamelotKey::new(12, CamelotMode::A).unwrap();
         let one_a = CamelotKey::new(1, CamelotMode::A).unwrap();
         assert!((twelve_a.compatibility_with(one_a) - 0.9).abs() < f32::EPSILON);
+        assert_eq!(twelve_a.signed_wheel_delta(one_a), 1);
+        assert_eq!(one_a.signed_wheel_delta(twelve_a), -1);
+    }
+
+    #[test]
+    fn directional_camelot_rewards_ascending_lifts_and_softens_percussive_tools() {
+        let eight_a = CamelotKey::new(8, CamelotMode::A).unwrap();
+        let ten_a = CamelotKey::new(10, CamelotMode::A).unwrap();
+        let two_b = CamelotKey::new(2, CamelotMode::B).unwrap();
+
+        let lift_up = eight_a.directional_compatibility(ten_a, true, 0.9);
+        let lift_down = eight_a.directional_compatibility(ten_a, false, 0.9);
+        assert!(
+            lift_up > lift_down,
+            "ascending +2 should outscore descending +2"
+        );
+
+        let clash_melodic = eight_a.directional_compatibility(two_b, true, 0.95);
+        let clash_percussive = eight_a.directional_compatibility(two_b, true, 0.05);
+        assert!(
+            clash_percussive > clash_melodic + 0.25,
+            "percussive tracks should tolerate key distance better than lush melodic tracks"
+        );
     }
 
     #[test]
