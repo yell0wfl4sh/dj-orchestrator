@@ -1,0 +1,157 @@
+DJ-ORCHESTRATOR — FULL TECHNICAL REFERENCE
+==========================================
+
+Live Radio Website: https://yell0wfl4sh.github.io/dj-orchestrator/
+Repository:         https://github.com/yell0wfl4sh/dj-orchestrator
+License:            MIT
+
+
+1. CLUB SIGNAL HYGIENE & MIXING ENGINE
+--------------------------------------
+All mixing parameters live in `rules.md` and hot-reload live every ~2 seconds while audio streams:
+
+- Mastered Low-End Preservation:
+  Club records keep their native studio kick and sub-bass untouched by default (`smart_kick_engine: false`).
+  When two decks overlap, a strict single-owner Sub-Bass Mutex (<100 Hz) prevents double-kick mud while
+  a master elliptical <120 Hz sub-bass mono-maker locks low-end phase coherence (`low_mono_corr >= 0.98`).
+
+- Phase-Compensated 4-Band LR4 Isolator (100 / 400 / 3000 Hz):
+  Cascaded 2nd-order all-pass phase compensation guarantees flat unity summing and zero comb filtering
+  when isolated vocals bypass resonant DJ filters.
+
+- Dynamic 220 Hz Overlap Mud Carve:
+  Automatically scoops -3.0 dB at 220 Hz during dual-deck blends and releases cleanly while cruising.
+
+- Strict Binary Hypermeter (4 / 8 / 16 / 32 / 64 bars):
+  Every transition locks to binary club phrasing anchored to real tracked downbeats (`bar_times` binary
+  search — zero mid-track drift).
+
+- Multi-Scale Club Energy Arcs & Directional Harmony:
+  Crates order along tempo-clustered `ClubArc` macro/meso energy curves with harmonic-rigidity-gated
+  directional Camelot scoring, 12-bin chroma continuity, sub-to-mid timbral matching, and vocal cooldown.
+
+
+2. DETERMINISTIC TRANSITION ARCHETYPES (`dj-core`)
+--------------------------------------------------
+- PHRASE BASS SWAP (16 bars):
+  Equal-power phrase blend with an instantaneous Beat-1 single-owner sub swap.
+
+- ARCHITECTURAL BLEND (32 bars):
+  Extended equal-power hypnotic blend with low-mid sculpting for minimal and warehouse techno.
+
+- BEAT-1 DROP SLAM (8-16 bars):
+  High-passed tease and tight tension breath into a full-band Beat-1 arrival.
+
+- SNARE-LOCK BLEND (8-16 bars):
+  Isolates <220 Hz on incoming broken-beat and electro cuts before a clean Beat-1 handoff.
+
+- FILTER ECHO DISSOLVE (8-16 bars):
+  Resonant HPF + warm 3.5 kHz-damped dub delay dissolve for wide tempo jumps or harmonic clashes
+  without loudness cavities.
+
+- HARD CUT SLAM (4-8 bars):
+  Crisp Beat-1 cut preventing dual-vocal clashes or injecting rapid floor contrast.
+
+
+3. BUILT-IN INTERNATIONAL CLUB MOODS
+------------------------------------
+- amsterdam-acid (default) : Amsterdam warehouse acid, 90s trance euphoria & peak-time 136-148 BPM cuts
+- berlin-hypnotic          : Deep Berlin hypnotic warehouse techno & 32-bar architectural blends (126-136 BPM)
+- groove-techno            : Relentless percussive hardgroove & locked rolling techno (136-144 BPM)
+- deep-melodic             : Warm melodic house, progressive underground & late-night club narratives (118-130 BPM)
+- broken-electro           : Raw analog electro, breakbeat techno & UK bass snare-locked cuts (124-138 BPM)
+
+
+4. WORKSPACE LAYOUT
+-------------------
+dj-orchestrator/
+├── Cargo.toml                  # Cargo workspace root
+├── crates/
+│   ├── dj-core/                # Zero-dependency decision brain: directional Camelot, ClubArc, transition router & rules
+│   ├── dj-audio/               # Real-time 44.1 kHz DSP & dual-deck club mixing engine
+│   │   └── src/
+│   │       ├── analysis.rs     # Wide-range BPM (70-185), zero-drift bar_times, club telemetry & K-weighted gain
+│   │       ├── stems.rs        # Demucs 4-stem loader, cached summary reader, BeatGrid & arrangement sections
+│   │       ├── dsp.rs          # Phase-compensated LR4 isolator, <120 Hz sub mono-maker, 220 Hz mud scoop, dub delay, VCA glue & limiter
+│   │       ├── slicer.rs       # Zero-click beat loop slicer & optional key/tempo-tuned auxiliary 909 drum layer
+│   │       ├── deck_player.rs  # 4-stem deck with 10 ms clickless HPF crossfades & all-pass vocal bypass
+│   │       ├── mixer.rs        # Dual-deck AutoDjEngine wired directly to dj-core's transition router
+│   │       └── io.rs           # Symphonia decoder (MP3/WAV/FLAC/OGG/M4A), PolyBLEP club synth, cpal live output, WAV export
+│   ├── dj-curator/             # International club mood taxonomy & hygiene-filtered rolling yt-dlp curator
+│   ├── dj-adapters/            # MIDI / OSC / Stdout control backends
+│   └── dj-cli/                 # `dj-orchestrator` live booth CLI, headless 24/7 `radio` broadcaster, Web UI & offline renderer
+├── site/                       # Attached Club Radio Website (living multicolor WebGL symbiote visualizer -> GitHub Pages)
+├── deploy/                     # Zero-token 24/7 Linux `systemd` service, launcher script & self-hosting guide
+├── tools/
+│   ├── stem_analyzer.py        # GPU Demucs (`htdemucs`) 4-stem separator, kick+snare beat tracker & Foote novelty cues
+│   └── batch_analyze.py        # One-command GPU batch analyzer for pre-building a 24/7 radio crate
+├── rules.md                    # Hot-reloaded club mixing rules
+├── docs/
+│   ├── reference.txt           # This full technical & CLI reference
+│   └── architecture.md         # Signal flow & architecture notes
+└── .github/workflows/
+    ├── ci.yml                  # GitHub Actions CI (fmt, clippy, headless clippy, tests)
+    └── pages.yml               # GitHub Pages auto-deploy for `site/`
+
+
+5. FULL CLI COMMAND REFERENCE
+-----------------------------
+
+A) Live Auto-DJ Mode + 60fps Booth UI (http://127.0.0.1:7777)
+   Requires `yt-dlp` and `ffmpeg` on PATH for online rolling mood curation:
+
+   cargo run --release -p dj-cli -- live --mood amsterdam-acid --lookahead 5 --open
+   cargo run --release -p dj-cli -- moods
+   cargo run --release -p dj-cli -- live --mood berlin-hypnotic --open
+   cargo run --release -p dj-cli -- live --mood groove-techno --record sets/groove_live.wav --open
+   cargo run --release -p dj-cli -- live --mood "detroit 3am electro" --open
+
+   Booth UI Keyboard Shortcuts:
+     L     Toggle expanded 4-Stem Arrangement Viewer
+     Z     Toggle Zen mode (ambient full-screen reactive visuals)
+     F     Fullscreen
+     M     Mix Now (trigger beat-locked phrase transition on next downbeat)
+     S     Quick Cut (trigger Beat-1 contrast cut)
+     Space Pause / Resume
+     Click DRM / BAS / VOC / MEL on either deck to mute/unmute individual stems live
+
+B) Local Crate Mixing (Live or Offline Render)
+
+   cargo run --release -p dj-cli -- live --local-dir /path/to/club-crate --mood amsterdam-acid
+   cargo run --release -p dj-cli -- render --local-dir /path/to/club-crate --mood berlin-hypnotic --out sets/my_mix.wav --duration 300
+
+C) 24/7 Zero-Token Multi-Loop Radio Server (/stream + Website + Optional RTMP)
+   Runs zero LLM calls and zero GPU inference at runtime (~5% CPU, ~150-400 MB RAM):
+
+   # Instant zero-asset synth radio test:
+   cargo run --release -p dj-cli -- radio --synth-demo --port 7777
+
+   # Local crate radio with multi-loop mood rotation:
+   cargo run --release -p dj-cli -- radio --local-dir /path/to/crate --bind 0.0.0.0 --port 7777 --public-readonly
+
+   # Custom schedule + optional 24/7 YouTube Live / Twitch RTMP push:
+   cargo run --release -p dj-cli -- radio --local-dir /path/to/crate \
+     --schedule "deep-melodic:45,groove-techno:45,amsterdam-acid:60,berlin-hypnotic:60,broken-electro:30" \
+     --rtmp-url rtmp://a.rtmp.youtube.com/live2/YOUR_KEY
+
+   # Headless Linux build (no ALSA / soundcard required):
+   cargo build --release -p dj-cli --no-default-features
+
+   # One-time GPU batch stem preparation before syncing to a CPU-only server:
+   python tools/batch_analyze.py ./crate --out-dir audio/stems
+
+   See `deploy/README.md` for `systemd` service setup and Cloudflare Tunnel / Tailscale hosting.
+
+D) Synthesized Club Demo & Track Telemetry Analysis
+
+   cargo run --release -p dj-cli -- synth-mix --out sets/club_demo.wav --duration 68
+   cargo run -p dj-cli -- analyze path/to/track.mp3
+
+
+6. TESTS & CI CHECKS
+--------------------
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p dj-cli --no-default-features -- -D warnings
+cargo test --workspace
+python -m py_compile tools/stem_analyzer.py tools/batch_analyze.py
